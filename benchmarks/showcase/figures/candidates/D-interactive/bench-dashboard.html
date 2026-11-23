@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh" data-zcode-design>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLooM Benchmark 交互看板</title>
+<style>
+:root {
+  --bg: #0f1424; --panel: #161d33; --panel2: #1a2340;
+  --fg: #e8ecf5; --muted: #a7b2cc; --faint: #8a94b0;
+  --rule: rgba(255,255,255,0.09);
+  --accent: #3ddc97; --accent2: #f5b544; --danger: #ff5d73;
+  --sans: 'Helvetica Neue', 'Hiragino Sans GB', 'PingFang SC', sans-serif;
+  --mono: 'Menlo', 'SF Mono', monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: var(--bg); color: var(--fg); font: 14px/1.55 var(--sans); }
+.page { max-width: 1160px; margin: 0 auto; padding: 32px 40px 48px; }
+h1 { font-size: 22px; letter-spacing: -0.01em; margin-bottom: 4px; }
+.sub { font: 11px/1.5 var(--mono); color: var(--faint); margin-bottom: 24px; letter-spacing: 0.08em; }
+
+.tabs { display: flex; gap: 6px; margin-bottom: 18px; border-bottom: 1px solid var(--rule); padding-bottom: 0; }
+.tab { padding: 9px 16px; cursor: pointer; color: var(--muted); font-size: 13.5px;
+       border-bottom: 2px solid transparent; transition: color .18s ease, border-color .18s ease; }
+.tab:hover { color: var(--fg); }
+.tab.on { color: var(--accent); border-bottom-color: var(--accent); }
+
+.panel { display: none; }
+.panel.on { display: block; animation: fade .25s ease; }
+@keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+.bar-row { display: grid; grid-template-columns: 190px 1fr 130px; gap: 12px; align-items: center; padding: 9px 0; }
+.bar-row .name { font-size: 13px; color: var(--fg); }
+.bar-row .name small { color: var(--faint); font: 10px var(--mono); display: block; }
+.bar-wrap { height: 22px; background: rgba(255,255,255,0.05); border-radius: 4px; overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 4px; transition: width .5s cubic-bezier(.2,.7,.3,1); }
+.bar-row .val { font: 12px var(--mono); color: var(--muted); text-align: right; }
+
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+.kpi { background: var(--panel2); border: 1px solid rgba(255,255,255,0.13); border-radius: 8px; padding: 14px 16px; }
+.kpi .v { font: 700 26px/1.1 var(--mono); color: var(--accent); }
+.kpi .v.warn { color: var(--accent2); } .kpi .v.danger { color: var(--danger); }
+.kpi .l { font: 10.5px/1.4 var(--mono); color: var(--faint); margin-top: 6px; letter-spacing: 0.03em; }
+.note { font: 11px/1.6 var(--mono); color: var(--faint); margin-top: 14px; }
+.src { font: 10px/1.5 var(--mono); color: var(--faint); opacity: .8; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>LLooM Benchmark 交互看板</h1>
+  <div class="sub">数据全部来自冻结文件 · replay_check 31/31 PASS · showcase_snapshot_not_formal_v02_release</div>
+
+  <div class="tabs" role="tablist">
+    <div class="tab on" data-t="rb" role="tab">RouterBench v0.2</div>
+    <div class="tab" data-t="sb" role="tab">SystemBench v0.1</div>
+    <div class="tab" data-t="sm" role="tab">S12 语义快照</div>
+  </div>
+
+  <!-- RouterBench -->
+  <div class="panel on" id="p-rb">
+    <div class="kpis">
+      <div class="kpi"><div class="v">−13.46%</div><div class="l">cost saving vs Always Strong<br>CI95 [12.20, 14.73]</div></div>
+      <div class="kpi"><div class="v">1.0005</div><div class="l">quality retention<br>CI [0.9957, 1.0052] 含 1.0</div></div>
+      <div class="kpi"><div class="v warn">0.6053</div><div class="l">Best Single quality<br>支配 P2（0.5863）</div></div>
+      <div class="kpi"><div class="v">12,345</div><div class="l">frozen test instances<br>bootstrap B=10k seed=3407</div></div>
+    </div>
+    <div id="rb-bars"></div>
+    <div class="note">读法：P2 相对 Always Strong 省成本且质量不降，并显著优于两种匹配随机基线；但 Best Single（per-dataset 在 calibration 选出的最优单模型）在质量与成本两点估计上都支配 P2。Oracle 为事后上界不可部署。</div>
+    <div class="src">来源：benchmarks/routerbench/reports/v02_test_report.json · runs + bootstrap_ci</div>
+  </div>
+
+  <!-- SystemBench -->
+  <div class="panel" id="p-sb">
+    <div class="kpis">
+      <div class="kpi"><div class="v">−14.95%</div><div class="l">workflow cost (B4 vs B3)<br>CI [−26.59, −5.16]</div></div>
+      <div class="kpi"><div class="v">2185→500</div><div class="l">simulated makespan ms<br>B2 seq → B3 par</div></div>
+      <div class="kpi"><div class="v">13.9%</div><div class="l">completion proxy<br>B2/B3/B4 相同</div></div>
+      <div class="kpi"><div class="v warn">26.2%</div><div class="l">O1 Node Oracle<br>事后上界</div></div>
+    </div>
+    <div id="sb-bars"></div>
+    <div class="note">读法：路由改变的是成本不是质量（completion 点估计不变）；并行调度省的是仿真时间（completion_tokens × 2ms），不是线上墙钟。unit = system_case。</div>
+    <div class="src">来源：benchmarks/systembench/reports/v01_report.json · summary + bootstrap_ci + v01_hardening.json</div>
+  </div>
+
+  <!-- S12 -->
+  <div class="panel" id="p-sm">
+    <div class="kpis">
+      <div class="kpi"><div class="v">4/6</div><div class="l">受控 probe agreement<br>P1536 vs P4096 winner</div></div>
+      <div class="kpi"><div class="v">16/32</div><div class="l">L1 matrix agreement<br>描述性（混身份）</div></div>
+      <div class="kpi"><div class="v warn">94.4→55.6%</div><div class="l">截断率 P1536→P4096<br>预算放宽生效</div></div>
+      <div class="kpi"><div class="v danger">119/180</div><div class="l">L2 cells partial<br>49 已评分 · NOT FOR HEADLINE</div></div>
+    </div>
+    <div id="sm-bars"></div>
+    <div class="note">读法：输出预算是路由的实质变量——预算放宽后中/强模型抬头（probe 排名翻转：weak 0.933 第一 → 0.833 最后）。全部 exploratory，不做 pooled 排行榜。</div>
+    <div class="src">来源：s12_5_protocol_stability.json + matrices/semantic_outcomes_l1.jsonl（agreement 由 jsonl 重算）</div>
+  </div>
+</div>
+<script>
+var DATA = {
+  rb: [
+    { n: 'Best Single', s: '最强单模型（支配 P2）', v: 0.6053, c: 0.000674, col: '#f5b544' },
+    { n: 'LLooM P2 Frozen', s: 'lloom@softgate0', v: 0.5863, c: 0.000821, col: '#3ddc97' },
+    { n: 'Always Strong', s: '全用最强模型', v: 0.586, c: 0.000948, col: '#ff5d73' },
+    { n: 'Strong-share rand.', s: '对照', v: 0.5749, c: 0.000899, col: '#8b7cf6' },
+    { n: 'Cost-matched rand.', s: '对照', v: 0.561, c: 0.000819, col: '#8b96b3' },
+    { n: 'Oracle', s: '事后上界 · 不可部署', v: 0.7122, c: 0.000118, col: '#6b7899' }
+  ],
+  sb: [
+    { n: 'O1 Node Oracle', s: '事后上界', v: 26.15, c: 0.00027, col: '#6b7899' },
+    { n: 'B2 Strong+Seq', s: 'makespan mean 2184.6ms', v: 13.85, c: 0.002896, col: '#ff5d73' },
+    { n: 'B3 Strong+Par', s: 'makespan mean 500ms', v: 13.85, c: 0.002896, col: '#ff5d73' },
+    { n: 'B4 P2+Par', s: 'makespan mean 500ms · 省 14.95%', v: 13.85, c: 0.002463, col: '#3ddc97' }
+  ],
+  sm: [
+    { n: 'probe weak', s: 'P1536 0.933 → P4096 0.833', v: 0.933, c: null, col: '#60a5fa' },
+    { n: 'probe mid', s: 'P1536 0.883 → P4096 0.967', v: 0.967, c: null, col: '#a78bfa' },
+    { n: 'probe strong', s: 'P1536 0.850 → P4096 0.950', v: 0.95, c: null, col: '#f472b6' }
+  ]
+};
+function bars(el, rows, mode) {
+  var maxV = mode === 'q' ? Math.max.apply(null, rows.map(r => r.v)) : Math.max.apply(null, rows.map(r => r.c));
+  var h = '';
+  rows.forEach(function (r) {
+    var v = mode === 'q' ? r.v : r.c;
+    var pct = Math.max(3, Math.round(v / maxV * 100));
+    var fmt = mode === 'q' ? r.v.toFixed(4) : '$' + (r.c * 1000).toFixed(3) + 'm';
+    h += '<div class="bar-row"><div class="name">' + r.n + '<small>' + r.s + '</small></div>'
+      + '<div class="bar-wrap"><div class="bar-fill" style="width:0%;background:' + r.col + '" data-pct="' + pct + '"></div></div>'
+      + '<div class="val">' + fmt + '</div></div>';
+  });
+  el.innerHTML = h;
+  requestAnimationFrame(function () {
+    requestAnimationFrame(function () {
+      el.querySelectorAll('.bar-fill').forEach(function (b) { b.style.width = b.dataset.pct + '%'; });
+    });
+  });
+}
+function show(t) {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x.dataset.t === t));
+  document.querySelectorAll('.panel').forEach(x => x.classList.toggle('on', x.id === 'p-' + t));
+  if (t === 'rb') bars(document.getElementById('rb-bars'), DATA.rb, 'q');
+  if (t === 'sb') bars(document.getElementById('sb-bars'), DATA.sb, 'c');
+  if (t === 'sm') bars(document.getElementById('sm-bars'), DATA.sm, 'q');
+}
+document.querySelectorAll('.tab').forEach(x => x.addEventListener('click', function () { show(x.dataset.t); }));
+show('rb');
+</script>
+</body>
+</html>
