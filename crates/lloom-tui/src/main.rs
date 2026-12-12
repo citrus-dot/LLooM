@@ -18,7 +18,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use std::io::{self, stdout, Write};
+use std::io::{self, stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static KB_ENHANCED: AtomicBool = AtomicBool::new(false);
@@ -49,9 +49,15 @@ struct Args {
     session: Option<String>,
 }
 
-pub fn inline_viewport_height() -> u16 {
+/// Compact inline viewport height: minimal during normal chat/streaming so
+/// native scrollback owns almost the entire terminal; expands only for popups.
+pub fn inline_viewport_height(expanded: bool) -> u16 {
     let term_height = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
-    term_height.saturating_sub(2).clamp(8, 14)
+    if expanded {
+        term_height.saturating_sub(2).clamp(8, 13)
+    } else {
+        term_height.saturating_sub(2).clamp(5, 6)
+    }
 }
 fn restore_terminal() {
     if KB_ENHANCED.swap(false, Ordering::SeqCst) {
@@ -101,17 +107,14 @@ async fn main() {
         KB_ENHANCED.store(true, Ordering::SeqCst);
     }
     let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let inline_height = inline_viewport_height();
+    let inline_height = inline_viewport_height(false);
     // Read initial cursor row ONCE before EventStream starts reading stdin.
     let init_y = cursor::position().map(|(_, y)| y).unwrap_or(0);
     let top_y = if init_y + inline_height <= term_h {
         init_y
     } else {
         let extra = (init_y + inline_height).saturating_sub(term_h);
-        for _ in 0..extra {
-            let _ = out.write_all(b"\r\n");
-        }
-        let _ = out.flush();
+        let _ = execute!(out, crossterm::terminal::ScrollUp(extra));
         term_h.saturating_sub(inline_height)
     };
     let backend = CrosstermBackend::new(out);

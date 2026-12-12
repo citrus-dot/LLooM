@@ -305,8 +305,8 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     if available_above > 0 {
         if !slash_matches.is_empty() {
             render_slash_popup(frame, chunks[0], &slash_matches, state.slash_selected, &pal);
-        } else if let Some(ref live) = state.live_assistant {
-            render_live_preview(frame, chunks[0], live, state.show_reasoning, state.tick);
+        } else if state.is_streaming() {
+            render_live_line(frame, chunks[0], state, &pal);
         }
     }
 
@@ -314,27 +314,172 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     render_footer(frame, chunks[2], state, &pal);
 }
 
-fn render_live_preview(
-    frame: &mut Frame,
-    area: Rect,
-    live: &TranscriptEntry,
+fn render_live_line(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let partial = state
+        .active_stream
+        .as_ref()
+        .map(|a| a.partial_line.as_str())
+        .unwrap_or("");
+    let line = if partial.is_empty() {
+        Line::from(Span::styled(
+            format!("  {spin} 正在生成… (Esc 停止)"),
+            Style::default().fg(pal.warn),
+        ))
+    } else {
+        Line::from(vec![
+            Span::styled(format!("  {spin} "), Style::default().fg(pal.warn)),
+            Span::styled(partial.to_string(), Style::default().fg(pal.text)),
+        ])
+    };
+    let row_area = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(1),
+        width: area.width,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(line), row_area);
+}
+
+/// Format a single streaming Markdown line into a styled `Line` while updating `in_code_block`.
+pub fn format_markdown_line(raw: &str, in_code_block: &mut bool) -> Line<'static> {
+    let pal = palette();
+    let trimmed = raw.trim_start();
+    if let Some(lang) = trimmed.strip_prefix("```") {
+        *in_code_block = !*in_code_block;
+        return if *in_code_block {
+            let label = if lang.trim().is_empty() {
+                "code".to_string()
+            } else {
+                lang.trim().to_string()
+            };
+            Line::from(Span::styled(
+                format!("  ┌─ {label} ────────────────────"),
+                Style::default().fg(pal.border),
+            ))
+        } else {
+            Line::from(Span::styled(
+                "  └────────────────────────────",
+                Style::default().fg(pal.border),
+            ))
+        };
+    }
+    if *in_code_block {
+        return Line::from(vec![
+            Span::styled("  │ ", Style::default().fg(pal.border)),
+            Span::styled(raw.to_string(), Style::default().fg(pal.accent)),
+        ]);
+    }
+    if let Some(heading) = trimmed.strip_prefix("### ") {
+        return Line::from(Span::styled(
+            format!("  {heading}"),
+            Style::default()
+                .fg(pal.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(heading) = trimmed
+        .strip_prefix("## ")
+        .or_else(|| trimmed.strip_prefix("# "))
+    {
+        return Line::from(Span::styled(
+            format!("  {heading}"),
+            Style::default()
+                .fg(pal.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(quote) = trimmed.strip_prefix("> ") {
+        return Line::from(vec![
+            Span::styled("  ▎ ", Style::default().fg(pal.muted)),
+            Span::styled(
+                quote.to_string(),
+                Style::default()
+                    .fg(pal.muted)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ]);
+    }
+    let mut spans = vec![Span::raw("  ".to_string())];
+    spans.extend(parse_inline_spans(raw, &pal));
+    Line::from(spans)
+}
+
+/// Format the compact footer badge line emitted when a streamed assistant turn finishes.
+pub fn format_assistant_footer(
+    reasoning: &str,
+    meta: &crate::state::ResponseMeta,
+    status: &MessageStatus,
     show_reasoning: bool,
-    tick: u64,
-) {
-    let lines = format_entry_lines(live, show_reasoning, tick);
-    let inner_width = area.width.saturating_sub(1).max(1) as usize;
-    let total_visual_lines: usize = lines
-        .iter()
-        .map(|l| {
-            let w: usize = l.spans.iter().map(|s| s.content.width()).sum();
-            w.div_ceil(inner_width).max(1)
-        })
-        .sum();
-    let scroll_y = total_visual_lines.saturating_sub(area.height as usize) as u16;
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(paragraph, area);
+) -> Vec<Line<'static>> {
+    let pal = palette();
+    let mut lines = Vec::new();
+    if !reasoning.is_empty() {
+        if show_reasoning {
+            lines.push(Line::from(Span::styled(
+                "  ▾ 思考过程",
+                Style::default().fg(pal.muted),
+            )));
+            for r in reasoning.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    │ {r}"),
+                    Style::default()
+                        .fg(pal.muted)
+                        .add_modifier(Modifier::ITALIC),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  ▸ 思考过程（{} 字 · Ctrl+O 切换默认展开）",
+                    reasoning.chars().count()
+                ),
+                Style::default().fg(pal.muted),
+            )));
+        }
+    }
+    let mut badges: Vec<String> = Vec::new();
+    if !meta.model.is_empty() {
+        badges.push(meta.model.clone());
+    }
+    if meta.input_tokens > 0 || meta.output_tokens > 0 {
+        badges.push(format!("{}→{} tok", meta.input_tokens, meta.output_tokens));
+    }
+    if meta.cost > 0.0 {
+        badges.push(format!("${:.4}", meta.cost));
+    }
+    if meta.duration > 0.0 {
+        badges.push(format!("{:.1}s", meta.duration));
+    }
+    if meta.cache_hit {
+        if let Some(sim) = meta.cache_sim {
+            badges.push(format!("semantic-cache {sim:.2}"));
+        } else {
+            badges.push("cache".into());
+        }
+    }
+    match status {
+        MessageStatus::Interrupted => {
+            lines.push(Line::from(Span::styled(
+                "  [stopped] 已停止生成（部分内容已保存）",
+                Style::default().fg(pal.warn),
+            )));
+        }
+        MessageStatus::Error => {
+            lines.push(Line::from(Span::styled(
+                "  ✗ 生成失败",
+                Style::default().fg(pal.error),
+            )));
+        }
+        _ if !badges.is_empty() => {
+            lines.push(Line::from(Span::styled(
+                format!("  [{}]", badges.join(" · ")),
+                Style::default().fg(pal.muted),
+            )));
+        }
+        _ => {}
+    }
+    lines
 }
 
 fn render_slash_popup(

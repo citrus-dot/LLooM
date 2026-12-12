@@ -325,6 +325,12 @@ pub struct ActiveStream {
     pub conv_id: Option<String>,
     pub asst_seq: Option<i64>,
     pub started_at: std::time::Instant,
+    /// Unterminated partial line currently streaming (displayed live above composer).
+    pub partial_line: String,
+    /// Whether the live Markdown stream is currently inside a fenced code block.
+    pub in_code_block: bool,
+    /// Whether we have already emitted the leading blank line for this assistant turn.
+    pub started_output: bool,
 }
 
 pub struct AppState {
@@ -336,9 +342,11 @@ pub struct AppState {
     pub conversation_id: Option<String>,
     pub conversation_title: Option<String>,
     pub last_user_query: Option<String>,
-    /// Completed entries queued to be flushed into the terminal's native scrollback via `insert_before`.
+    /// Completed entries queued to be flushed into the terminal's native scrollback.
     pub pending_entries: Vec<TranscriptEntry>,
-    /// Currently streaming assistant response rendered live inside the inline viewport.
+    /// Pre-formatted lines queued for immediate live streaming into native scrollback.
+    pub pending_raw_lines: Vec<ratatui::text::Line<'static>>,
+    /// Currently streaming assistant response (holds accumulated content/meta/plan).
     pub live_assistant: Option<TranscriptEntry>,
     pub composer: Composer,
     pub slash_selected: usize,
@@ -364,6 +372,7 @@ impl AppState {
             conversation_title: None,
             last_user_query: None,
             pending_entries: Vec::new(),
+            pending_raw_lines: Vec::new(),
             live_assistant: None,
             composer: Composer::default(),
             slash_selected: 0,

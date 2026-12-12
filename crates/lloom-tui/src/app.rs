@@ -16,7 +16,7 @@ use crossterm::execute;
 use crossterm::style::{
     Attribute, Color as CtColor, Print, ResetColor, SetAttribute, SetForegroundColor,
 };
-use crossterm::terminal::{Clear as TermClear, ClearType};
+use crossterm::terminal::{Clear as TermClear, ClearType, ScrollUp};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -37,8 +37,14 @@ pub async fn run(
     initial_session: Option<String>,
     mut viewport_y: u16,
 ) -> Result<(), String> {
+    let mut current_viewport_h = crate::inline_viewport_height(false);
     refresh_status(&client, &mut state).await;
-    flush_lines_to_scrollback(terminal, &mut viewport_y, ui::welcome_lines(&state))?;
+    flush_lines_to_scrollback(
+        terminal,
+        &mut viewport_y,
+        current_viewport_h,
+        ui::welcome_lines(&state),
+    )?;
 
     if let Some(cid) = initial_session {
         let opt = crate::state::PickerOption {
@@ -57,13 +63,25 @@ pub async fn run(
     let mut stream_rx: Option<mpsc::UnboundedReceiver<StreamMessage>> = None;
 
     loop {
-        if !state.pending_entries.is_empty() {
+        let want_expanded = state.picker.is_some()
+            || state.wizard.is_some()
+            || state
+                .composer
+                .slash_prefix()
+                .is_some_and(|p| !match_commands(p).is_empty());
+        let desired_h = crate::inline_viewport_height(want_expanded);
+        if desired_h != current_viewport_h {
+            resize_inline_viewport(terminal, &mut viewport_y, desired_h)?;
+            current_viewport_h = desired_h;
+        }
+
+        if !state.pending_entries.is_empty() || !state.pending_raw_lines.is_empty() {
+            let mut out_lines: Vec<Line<'static>> = std::mem::take(&mut state.pending_raw_lines);
             let drained: Vec<TranscriptEntry> = std::mem::take(&mut state.pending_entries);
-            let mut out_lines: Vec<Line<'static>> = Vec::new();
             for entry in &drained {
                 out_lines.extend(ui::format_entry_lines(entry, state.show_reasoning, state.tick));
             }
-            flush_lines_to_scrollback(terminal, &mut viewport_y, out_lines)?;
+            flush_lines_to_scrollback(terminal, &mut viewport_y, current_viewport_h, out_lines)?;
         }
 
         terminal
@@ -88,7 +106,7 @@ pub async fn run(
                                 let mut out = stdout();
                                 let _ = execute!(out, MoveTo(0, 0), TermClear(ClearType::All));
                                 viewport_y = 0;
-                                reanchor_viewport(terminal, viewport_y)?;
+                                reanchor_viewport(terminal, viewport_y, current_viewport_h)?;
                             }
                         }
                     }
@@ -96,7 +114,8 @@ pub async fn run(
                         handle_paste(&text, &mut state);
                     }
                     Some(Ok(Event::Resize(w, h))) => {
-                        let inline_h = crate::inline_viewport_height();
+                        let inline_h = crate::inline_viewport_height(want_expanded);
+                        current_viewport_h = inline_h;
                         viewport_y = viewport_y.min(h.saturating_sub(inline_h));
                         *terminal = Terminal::with_options(
                             CrosstermBackend::new(stdout()),
@@ -180,26 +199,49 @@ fn line_visual_rows(line: &Line<'_>, width: usize) -> usize {
 fn reanchor_viewport(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     top_y: u16,
+    height: u16,
 ) -> Result<(), String> {
     let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let height = crate::inline_viewport_height();
-    let clamped_y = top_y.min(term_h.saturating_sub(height));
+    let clamped_h = height.min(term_h.max(1));
+    let clamped_y = top_y.min(term_h.saturating_sub(clamped_h));
     *terminal = Terminal::with_options(
         CrosstermBackend::new(stdout()),
         TerminalOptions {
-            viewport: Viewport::Fixed(Rect::new(0, clamped_y, term_w, height)),
+            viewport: Viewport::Fixed(Rect::new(0, clamped_y, term_w, clamped_h)),
         },
     )
     .map_err(|e| format!("重建内联视口失败: {e}"))?;
     Ok(())
 }
 
-/// Write styled lines directly to stdout as native UTF-8 + ANSI text, bypassing
-/// ratatui's cell-grid `insert_before` (which emits extra spaces after CJK wide chars)
-/// and re-anchoring via `Viewport::Fixed` (never queries stdin cursor position).
+fn resize_inline_viewport(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    viewport_y: &mut u16,
+    new_height: u16,
+) -> Result<(), String> {
+    let (_, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+    let mut out = stdout();
+    let _ = execute!(
+        out,
+        MoveTo(0, *viewport_y),
+        TermClear(ClearType::FromCursorDown)
+    );
+    if *viewport_y + new_height > term_h {
+        let extra = (*viewport_y + new_height).saturating_sub(term_h);
+        let _ = execute!(out, ScrollUp(extra));
+        *viewport_y = term_h.saturating_sub(new_height);
+    }
+    let _ = out.flush();
+    reanchor_viewport(terminal, *viewport_y, new_height)
+}
+
+/// Write styled lines directly to stdout as native UTF-8 + ANSI text, using
+/// `ScrollUp` whenever the viewport would overflow so scrollback always moves up
+/// cleanly and newly printed user/AI lines are never overwritten.
 fn flush_lines_to_scrollback(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     viewport_y: &mut u16,
+    height: u16,
     lines: Vec<Line<'static>>,
 ) -> Result<(), String> {
     if lines.is_empty() {
@@ -207,7 +249,6 @@ fn flush_lines_to_scrollback(
     }
     let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
     let width = term_w.max(1) as usize;
-    let height = crate::inline_viewport_height();
 
     let mut out = stdout();
     execute!(
@@ -217,9 +258,10 @@ fn flush_lines_to_scrollback(
     )
     .map_err(|e| format!("清理视口失败: {e}"))?;
 
-    let mut printed_rows: usize = 0;
+    let mut cur_y = *viewport_y as usize;
+    let last_row = term_h.saturating_sub(1) as usize;
     for line in &lines {
-        printed_rows += line_visual_rows(line, width);
+        let rows = line_visual_rows(line, width);
         for span in &line.spans {
             if let Some(fg) = span.style.fg.and_then(map_color) {
                 let _ = execute!(out, SetForegroundColor(fg));
@@ -233,22 +275,24 @@ fn flush_lines_to_scrollback(
             let _ = execute!(out, Print(&span.content), ResetColor);
         }
         let _ = out.write_all(b"\r\n");
+        // Printing a line of `rows` visual rows + `\r\n` advances cur_y by `rows`,
+        // automatically scrolling the terminal if it passes `last_row`.
+        cur_y = (cur_y + rows).min(last_row);
     }
 
-    // Track cursor row without issuing a DSR stdin query (which races EventStream).
-    let after_y = (*viewport_y as usize + printed_rows).min(term_h.saturating_sub(1) as usize) as u16;
+    let after_y = cur_y as u16;
     if after_y + height <= term_h {
         *viewport_y = after_y;
     } else {
+        // Scroll the entire screen upward so the newly printed lines stay visible
+        // above the inline viewport instead of being overwritten.
         let extra = (after_y + height).saturating_sub(term_h);
-        for _ in 0..extra {
-            let _ = out.write_all(b"\r\n");
-        }
+        let _ = execute!(out, ScrollUp(extra));
         *viewport_y = term_h.saturating_sub(height);
     }
     let _ = out.flush();
 
-    reanchor_viewport(terminal, *viewport_y)
+    reanchor_viewport(terminal, *viewport_y, height)
 }
 
 enum KeyAction {
@@ -607,8 +651,49 @@ async fn start_chat_turn(
         conv_id,
         asst_seq,
         started_at: Instant::now(),
+        partial_line: String::new(),
+        in_code_block: false,
+        started_output: false,
     });
     Some(rx)
+}
+
+fn flush_final_stream_lines(
+    active: Option<&mut ActiveStream>,
+    state: &mut AppState,
+    content: &str,
+    reasoning: &str,
+    meta: &ResponseMeta,
+    status: &MessageStatus,
+) {
+    let mut started = false;
+    if let Some(a) = active {
+        started = a.started_output;
+        if !a.partial_line.is_empty() {
+            let tail = std::mem::take(&mut a.partial_line);
+            state
+                .pending_raw_lines
+                .push(ui::format_markdown_line(&tail, &mut a.in_code_block));
+            started = true;
+        }
+    }
+    // If the response arrived as a single `result` event without `token` deltas (e.g. cache hit),
+    // emit the full Markdown content now.
+    if !started && !content.is_empty() {
+        state.pending_raw_lines.push(Line::default());
+        let mut in_code = false;
+        for l in content.lines() {
+            state
+                .pending_raw_lines
+                .push(ui::format_markdown_line(l, &mut in_code));
+        }
+    }
+    state.pending_raw_lines.extend(ui::format_assistant_footer(
+        reasoning,
+        meta,
+        status,
+        state.show_reasoning,
+    ));
 }
 
 async fn handle_stream_message(
@@ -622,103 +707,123 @@ async fn handle_stream_message(
             false
         }
         StreamMessage::Error(err) => {
-            let active = state.active_stream.take();
-            if let Some(mut live) = state.live_assistant.take() {
-                if let TranscriptEntry::Assistant {
-                    ref mut content,
-                    ref mut status,
-                    ..
-                } = live
-                {
-                    if content.is_empty() {
-                        *content = format!("请求失败: {err}");
-                    } else {
-                        content.push_str(&format!("\n\n> 错误: {err}"));
-                    }
-                    *status = MessageStatus::Error;
-                    if let Some(a) = active {
-                        if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
-                            let _ = client
-                                .update_message(&cid, seq, content, json!({ "status": "done", "error": true }))
-                                .await;
-                        }
+            let mut active = state.active_stream.take();
+            if let Some(TranscriptEntry::Assistant {
+                mut content,
+                reasoning,
+                meta,
+                ..
+            }) = state.live_assistant.take()
+            {
+                if content.is_empty() {
+                    content = format!("请求失败: {err}");
+                } else {
+                    content.push_str(&format!("\n\n> 错误: {err}"));
+                }
+                flush_final_stream_lines(
+                    active.as_mut(),
+                    state,
+                    &content,
+                    &reasoning,
+                    &meta,
+                    &MessageStatus::Error,
+                );
+                if let Some(a) = active {
+                    if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
+                        let _ = client
+                            .update_message(
+                                &cid,
+                                seq,
+                                &content,
+                                json!({ "status": "done", "error": true }),
+                            )
+                            .await;
                     }
                 }
-                state.push_entry(live);
             }
             true
         }
         StreamMessage::Aborted => {
-            let active = state.active_stream.take();
-            if let Some(mut live) = state.live_assistant.take() {
-                if let TranscriptEntry::Assistant {
-                    ref content,
-                    ref mut status,
-                    ..
-                } = live
-                {
-                    *status = MessageStatus::Interrupted;
-                    if let Some(a) = active {
-                        if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
-                            let saved = if content.is_empty() {
-                                "> [已停止生成]".to_string()
-                            } else {
-                                format!("{content}\n\n> [已停止生成]")
-                            };
-                            let _ = client
-                                .update_message(&cid, seq, &saved, json!({ "status": "interrupted" }))
-                                .await;
-                        }
+            let mut active = state.active_stream.take();
+            if let Some(TranscriptEntry::Assistant {
+                content,
+                reasoning,
+                meta,
+                ..
+            }) = state.live_assistant.take()
+            {
+                flush_final_stream_lines(
+                    active.as_mut(),
+                    state,
+                    &content,
+                    &reasoning,
+                    &meta,
+                    &MessageStatus::Interrupted,
+                );
+                if let Some(a) = active {
+                    if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
+                        let saved = if content.is_empty() {
+                            "> [已停止生成]".to_string()
+                        } else {
+                            format!("{content}\n\n> [已停止生成]")
+                        };
+                        let _ = client
+                            .update_message(&cid, seq, &saved, json!({ "status": "interrupted" }))
+                            .await;
                     }
                 }
-                state.push_entry(live);
             }
             state.status_hint = "已停止生成".into();
             true
         }
         StreamMessage::Finished => {
-            let active = state.active_stream.take();
+            let mut active = state.active_stream.take();
             let elapsed = active
                 .as_ref()
                 .map(|a| a.started_at.elapsed().as_secs_f64())
                 .unwrap_or(0.0);
-            if let Some(mut live) = state.live_assistant.take() {
-                if let TranscriptEntry::Assistant {
-                    ref content,
-                    ref reasoning,
-                    ref mut meta,
-                    ref mut status,
-                    ..
-                } = live
-                {
-                    if *status == MessageStatus::Streaming {
-                        *status = MessageStatus::Done;
-                    }
-                    if meta.duration <= 0.0 {
-                        meta.duration = elapsed;
-                    }
-                    if let Some(a) = active {
-                        if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
-                            let persist_meta = json!({
-                                "status": "done",
-                                "model": meta.model,
-                                "input_tokens": meta.input_tokens,
-                                "output_tokens": meta.output_tokens,
-                                "cost": meta.cost,
-                                "saved_cost": meta.saved_cost,
-                                "duration": meta.duration,
-                                "cache_hit": meta.cache_hit,
-                                "cache_sim": meta.cache_sim,
-                                "reasoning": if reasoning.is_empty() { Value::Null } else { Value::String(reasoning.clone()) },
-                            });
-                            let final_text = if content.is_empty() { "(无返回)" } else { content.as_str() };
-                            let _ = client
-                                .update_message(&cid, seq, final_text, persist_meta)
-                                .await;
-                        }
+            if let Some(TranscriptEntry::Assistant {
+                content,
+                reasoning,
+                mut meta,
+                mut status,
+                ..
+            }) = state.live_assistant.take()
+            {
+                if status == MessageStatus::Streaming {
+                    status = MessageStatus::Done;
+                }
+                if meta.duration <= 0.0 {
+                    meta.duration = elapsed;
+                }
+                flush_final_stream_lines(
+                    active.as_mut(),
+                    state,
+                    &content,
+                    &reasoning,
+                    &meta,
+                    &status,
+                );
+                if let Some(a) = active {
+                    if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
+                        let persist_meta = json!({
+                            "status": "done",
+                            "model": meta.model,
+                            "input_tokens": meta.input_tokens,
+                            "output_tokens": meta.output_tokens,
+                            "cost": meta.cost,
+                            "saved_cost": meta.saved_cost,
+                            "duration": meta.duration,
+                            "cache_hit": meta.cache_hit,
+                            "cache_sim": meta.cache_sim,
+                            "reasoning": if reasoning.is_empty() { Value::Null } else { Value::String(reasoning.clone()) },
+                        });
+                        let final_text = if content.is_empty() { "(无返回)" } else { content.as_str() };
+                        let _ = client
+                            .update_message(&cid, seq, final_text, persist_meta)
+                            .await;
                     }
                 }
-                state.push_entry(live);
             }
             true
         }
@@ -806,6 +911,21 @@ fn apply_sse_event(ev: SseEvent, state: &mut AppState) {
         "token" => {
             if let Some(delta) = d.get("delta").and_then(Value::as_str) {
                 content.push_str(delta);
+                if let Some(ref mut active) = state.active_stream {
+                    if !active.started_output {
+                        active.started_output = true;
+                        state.pending_raw_lines.push(Line::default());
+                    }
+                    active.partial_line.push_str(delta);
+                    while let Some(nl) = active.partial_line.find('\n') {
+                        let completed = active.partial_line[..nl].trim_end_matches('\r').to_string();
+                        active.partial_line.drain(..=nl);
+                        state.pending_raw_lines.push(ui::format_markdown_line(
+                            &completed,
+                            &mut active.in_code_block,
+                        ));
+                    }
+                }
             }
             if let Some(model) = d.get("model").and_then(Value::as_str) {
                 if !model.is_empty() {
