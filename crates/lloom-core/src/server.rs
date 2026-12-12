@@ -768,7 +768,7 @@ pub(crate) async fn chat_with_failover(
                 // 客户端参数错误（HTTP 400）不应拉低全局模型健康状态
                 if !matches!(
                     e,
-                    AppError::Provider(crate::error::ProviderError::InvalidRequest(_))
+                    AppError::Provider(crate::error::ProviderError::InvalidRequest { .. })
                 ) {
                     crate::health::record_outcome(db, name, false);
                 }
@@ -942,7 +942,7 @@ async fn chat_stream(State(state): State<AppState>, Json(req): Json<ChatBody>) -
             Err(e) => {
                 if !matches!(
                     e,
-                    AppError::Provider(crate::error::ProviderError::InvalidRequest(_))
+                    AppError::Provider(crate::error::ProviderError::InvalidRequest { .. })
                 ) {
                     crate::health::record_outcome(&state.db, &name, false);
                 }

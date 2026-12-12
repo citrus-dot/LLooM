@@ -833,7 +833,7 @@ mod edge_tests {
         assert!(!rep.blocked);
         assert_eq!(
             masked[0]["content"][0]["text"].as_str(),
-            Some("卡号 [CREDIT_CARD]")
+            Some("卡号 [CARD]")
         );
     }
 

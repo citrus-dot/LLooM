@@ -1,0 +1,125 @@
+//! LLooM TUI — Codex-style slash-command terminal interface powered by ratatui.
+
+mod app;
+mod client;
+mod commands;
+mod state;
+mod ui;
+
+use clap::Parser;
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use std::io::{self, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static KB_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "lloom-tui",
+    version,
+    about = "LLooM TUI — Codex-style slash-command terminal client for lloom-server"
+)]
+struct Args {
+    /// LLooM server base URL (defaults to LLOOM_SERVER_URL or http://127.0.0.1:7861)
+    #[arg(long)]
+    server: Option<String>,
+
+    /// Optional API key for authenticated /v1 or remote deployments
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Pin a specific model name at startup (default: auto routing)
+    #[arg(short, long)]
+    model: Option<String>,
+
+    /// Resume an existing conversation by ID at startup
+    #[arg(long)]
+    session: Option<String>,
+}
+
+fn restore_terminal() {
+    if KB_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout(), DisableBracketedPaste);
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let api_client = match client::ApiClient::new(args.server, args.api_key) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Always restore terminal state on panic.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+
+    if let Err(e) = enable_raw_mode() {
+        eprintln!("failed to enable raw mode: {e}");
+        std::process::exit(1);
+    }
+    let mut out = stdout();
+    if let Err(e) = execute!(out, EnableBracketedPaste) {
+        restore_terminal();
+        eprintln!("failed to initialize terminal: {e}");
+        std::process::exit(1);
+    }
+    // Enable Kitty keyboard enhancement protocol when supported so Shift+Enter
+    // is reported distinctly from Enter.
+    if supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KB_ENHANCED.store(true, Ordering::SeqCst);
+    }
+    let term_height = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+    let inline_height = term_height.saturating_sub(2).clamp(8, 14);
+    let backend = CrosstermBackend::new(out);
+    let mut terminal = match Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Inline(inline_height),
+        },
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            restore_terminal();
+            eprintln!("failed to create ratatui inline terminal: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let init_state = state::AppState::new(api_client.base_url().to_string(), args.model);
+    let result = app::run(&mut terminal, api_client, init_state, args.session).await;
+
+    let _ = terminal.clear();
+    restore_terminal();
+    let _ = terminal.show_cursor();
+    println!();
+
+    if let Err(e) = result {
+        let _ = io::Write::write_all(&mut io::stderr(), format!("lloom-tui error: {e}\n").as_bytes());
+        std::process::exit(1);
+    }
+}

@@ -978,7 +978,7 @@ pub async fn orchestrate_native(
                         Err(e) => {
                             if !matches!(
                                 e,
-                                AppError::Provider(crate::error::ProviderError::InvalidRequest(_))
+                                AppError::Provider(crate::error::ProviderError::InvalidRequest { .. })
                             ) {
                                 crate::health::record_outcome(&db_owned, &spec.name, false);
                             }
