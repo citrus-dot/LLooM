@@ -1,7 +1,7 @@
 //! Fullscreen ratatui UI (no top header bar, iamb-style bottom Ex command bar, fzf-tab popup).
 
 use crate::commands::{match_commands_with_indices, CommandMatch};
-use crate::state::{AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry};
+use crate::state::{AppState, Focus, MessageStatus, PickerModal, PromptWizard, TranscriptEntry};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -101,7 +101,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     }
 }
 
-fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
+fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &Palette) {
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -134,21 +134,79 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, pal: &Pale
         }
     }
 
+    let search_needle = state
+        .search_bar
+        .as_ref()
+        .map(|s| s.query.as_str())
+        .filter(|q| !q.is_empty())
+        .or(state.active_search.as_deref())
+        .map(str::to_ascii_lowercase);
+
     let inner_width = area.width.saturating_sub(1).max(1) as usize;
-    let total_visual_lines: usize = lines
-        .iter()
-        .map(|l| {
-            let w: usize = l.spans.iter().map(|s| s.content.width()).sum();
-            w.div_ceil(inner_width).max(1)
-        })
-        .sum();
+    let mut total_visual_lines: usize = 0;
+    let mut match_lines: Vec<usize> = Vec::new();
+    for line in &mut lines {
+        if let Some(ref needle) = search_needle {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if plain.to_ascii_lowercase().contains(needle) {
+                match_lines.push(total_visual_lines);
+                highlight_search_in_line(line, needle, pal);
+            }
+        }
+        let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+        total_visual_lines += w.div_ceil(inner_width).max(1);
+    }
+
     let max_scroll = total_visual_lines.saturating_sub(area.height as usize);
+    state.last_transcript_height = area.height.max(1);
+    state.last_transcript_max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+    state.scroll_from_bottom = state.scroll_from_bottom.min(state.last_transcript_max_scroll);
+    state.search_match_lines = match_lines;
+
     let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom as usize) as u16;
 
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
     frame.render_widget(paragraph, area);
+}
+
+fn highlight_search_in_line(line: &mut Line<'static>, needle_lower: &str, pal: &Palette) {
+    if needle_lower.is_empty() {
+        return;
+    }
+    let hl_style = Style::default()
+        .fg(Color::Black)
+        .bg(pal.warn)
+        .add_modifier(Modifier::BOLD);
+    let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len());
+    for span in std::mem::take(&mut line.spans) {
+        let text = span.content.into_owned();
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains(needle_lower) {
+            new_spans.push(Span::styled(text, span.style));
+            continue;
+        }
+        // Only split ASCII-safe byte indices when lower length matches original length.
+        if lower.len() != text.len() {
+            new_spans.push(Span::styled(text, hl_style));
+            continue;
+        }
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(needle_lower) {
+            let start = cursor + rel;
+            let end = start + needle_lower.len();
+            if start > cursor {
+                new_spans.push(Span::styled(text[cursor..start].to_string(), span.style));
+            }
+            new_spans.push(Span::styled(text[start..end].to_string(), hl_style));
+            cursor = end;
+        }
+        if cursor < text.len() {
+            new_spans.push(Span::styled(text[cursor..].to_string(), span.style));
+        }
+    }
+    line.spans = new_spans;
 }
 
 fn format_entry_lines(
@@ -563,7 +621,10 @@ fn render_composer(
     let is_vim_normal = state.composer.vim_enabled && state.composer.vim.is_normal_mode();
     let border_color = if state.is_streaming() {
         pal.warn
-    } else if state.cmd_bar.is_some() {
+    } else if state.cmd_bar.is_some()
+        || state.search_bar.is_some()
+        || state.focus == Focus::Transcript
+    {
         pal.border
     } else if is_vim_normal {
         pal.primary
@@ -620,6 +681,8 @@ fn render_composer(
     if state.picker.is_none()
         && state.wizard.is_none()
         && state.cmd_bar.is_none()
+        && state.search_bar.is_none()
+        && state.focus == Focus::Composer
         && inner.width > 2
         && inner.height > 0
     {
@@ -663,22 +726,65 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
         }
         return;
     }
+    if let Some(ref sbar) = state.search_bar {
+        let sigil = if sbar.reverse { "?" } else { "/" };
+        let line = Line::from(vec![
+            Span::styled(
+                sigil,
+                Style::default()
+                    .fg(pal.warn)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(sbar.query.clone(), Style::default().fg(pal.text)),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        let cx = area.x + 1 + sbar.query.width() as u16;
+        if cx < area.x + area.width {
+            frame.set_cursor_position((cx, area.y));
+        }
+        return;
+    }
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     if state.composer.vim_enabled {
-        let badge = state.composer.vim.mode_badge();
-        let mode_color = if badge.contains("INSERT") {
-            pal.success
-        } else if badge.contains("VISUAL") {
-            pal.warn
+        let (label, mode_color) = if state.focus == Focus::Transcript {
+            let mut tag = "NORMAL · TRANSCRIPT".to_string();
+            if state.transcript_count > 0 {
+                tag.push_str(&format!(" {}", state.transcript_count));
+            }
+            if let Some(p) = state.transcript_pending {
+                tag.push(' ');
+                tag.push(p);
+            }
+            (tag, pal.accent)
         } else {
-            pal.primary
+            let badge = state.composer.vim.mode_badge();
+            let color = if badge.contains("INSERT") {
+                pal.success
+            } else if badge.contains("VISUAL") {
+                pal.warn
+            } else {
+                pal.primary
+            };
+            (badge, color)
         };
         spans.push(Span::styled(
-            format!(" [{badge}]"),
+            format!(" [{label}]"),
             Style::default()
                 .fg(mode_color)
                 .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(ref q) = state.active_search {
+        let total = state.search_match_lines.len();
+        let cur = if total > 0 {
+            (state.search_match_idx % total) + 1
+        } else {
+            0
+        };
+        spans.push(Span::styled(
+            format!(" [/{q} {cur}/{total}]"),
+            Style::default().fg(pal.warn),
         ));
     }
     if !state.connected {

@@ -66,6 +66,21 @@ pub struct CommandBar {
     pub selected: usize,
 }
 
+/// Bottom Vim search bar (`/...` or `?...`) for searching the transcript.
+#[derive(Debug, Clone, Default)]
+pub struct SearchBar {
+    pub query: String,
+    pub reverse: bool,
+}
+
+/// Active focus pane (aligned with `iamb`: message history vs message composer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    #[default]
+    Composer,
+    Transcript,
+}
+
 /// Multi-line chat input composer.
 /// - Standard mode (default): direct UTF-8 editing, `/` triggers slash-command autocomplete.
 /// - Vim mode (`/vim` or `--vim`): backed by `modalkit`'s full Vim engine; composer is pure chat,
@@ -407,9 +422,22 @@ pub struct AppState {
     pub last_user_query: Option<String>,
     pub transcript: Vec<TranscriptEntry>,
     pub composer: Composer,
+    pub focus: Focus,
     pub slash_selected: usize,
     /// Active bottom Ex command bar (`:...`) opened from Vim Normal mode.
     pub cmd_bar: Option<CommandBar>,
+    /// Active bottom search bar (`/...` or `?...`).
+    pub search_bar: Option<SearchBar>,
+    /// Last executed transcript search query (for highlighting & `n`/`N` jumps).
+    pub active_search: Option<String>,
+    /// Visual line offsets of transcript lines matching `active_search`.
+    pub search_match_lines: Vec<usize>,
+    pub search_match_idx: usize,
+    /// Transcript-focus Vim numeric prefix (e.g. `10j`) and pending multi-key (`g`, `z`, `Ctrl+W`).
+    pub transcript_count: usize,
+    pub transcript_pending: Option<char>,
+    pub last_transcript_height: u16,
+    pub last_transcript_max_scroll: u16,
     pub picker: Option<PickerModal>,
     pub wizard: Option<PromptWizard>,
     pub active_stream: Option<ActiveStream>,
@@ -439,8 +467,17 @@ impl AppState {
             last_user_query: None,
             transcript: Vec::new(),
             composer,
+            focus: Focus::Composer,
             slash_selected: 0,
             cmd_bar: None,
+            search_bar: None,
+            active_search: None,
+            search_match_lines: Vec::new(),
+            search_match_idx: 0,
+            transcript_count: 0,
+            transcript_pending: None,
+            last_transcript_height: 20,
+            last_transcript_max_scroll: 0,
             picker: None,
             wizard: None,
             active_stream: None,

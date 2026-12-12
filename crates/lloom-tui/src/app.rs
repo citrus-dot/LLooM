@@ -6,11 +6,11 @@ use crate::commands::{
     CommandEffect,
 };
 use crate::state::{
-    ActiveStream, AppState, CommandBar, MessageStatus, PickerKind, PlanView, ResponseMeta,
-    SubTaskView, TranscriptEntry,
+    ActiveStream, AppState, CommandBar, Focus, MessageStatus, PickerKind, PlanView, ResponseMeta,
+    SearchBar, SubTaskView, TranscriptEntry,
 };
 use crate::ui;
-use crate::vim::{VimCursorShape, VimOutcome};
+use crate::vim::{ScrollDelta, VimCursorShape, VimEffect, WindowFocusDir};
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
@@ -55,8 +55,10 @@ pub async fn run(
             && state.picker.is_none()
             && state.wizard.is_none()
         {
-            if state.cmd_bar.is_some() {
+            if state.cmd_bar.is_some() || state.search_bar.is_some() {
                 Some(VimCursorShape::Bar)
+            } else if state.focus == Focus::Transcript {
+                Some(VimCursorShape::Block)
             } else {
                 Some(state.composer.vim.cursor_shape())
             }
@@ -163,12 +165,15 @@ fn handle_paste(text: &str, state: &mut AppState) {
     if let Some(ref mut bar) = state.cmd_bar {
         bar.input.push_str(&text.replace(['\r', '\n'], ""));
         bar.selected = 0;
+    } else if let Some(ref mut sbar) = state.search_bar {
+        sbar.query.push_str(&text.replace(['\r', '\n'], ""));
     } else if let Some(ref mut wizard) = state.wizard {
         wizard.input.push_str(&text.replace(['\r', '\n'], ""));
     } else if let Some(ref mut picker) = state.picker {
         picker.filter.push_str(&text.replace(['\r', '\n'], ""));
         picker.selected = 0;
     } else {
+        state.focus = Focus::Composer;
         state.composer.insert_str(text);
     }
 }
@@ -187,10 +192,15 @@ async fn handle_key(
             state.status_hint = "正在停止生成…".into();
             return None;
         }
-        if state.picker.is_some() || state.wizard.is_some() || state.cmd_bar.is_some() {
+        if state.picker.is_some()
+            || state.wizard.is_some()
+            || state.cmd_bar.is_some()
+            || state.search_bar.is_some()
+        {
             state.picker = None;
             state.wizard = None;
             state.cmd_bar = None;
+            state.search_bar = None;
             return None;
         }
         let now = Instant::now();
@@ -220,6 +230,11 @@ async fn handle_key(
         return handle_cmd_bar_key(key, state, client).await;
     }
 
+    if state.search_bar.is_some() {
+        handle_search_bar_key(key, state);
+        return None;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
         state.show_reasoning = !state.show_reasoning;
         state.status_hint = if state.show_reasoning {
@@ -236,41 +251,37 @@ async fn handle_key(
         return None;
     }
 
-    // Transcript scrolling (PgUp/PgDn everywhere; Ctrl+U/Ctrl+D in Vim Normal mode)
+    // Transcript scrolling via PgUp/PgDn everywhere
     match key.code {
         KeyCode::PageUp => {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
+            apply_scroll_delta(ScrollDelta::HalfPageUp(1), state);
             return None;
         }
         KeyCode::PageDown => {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
-            return None;
-        }
-        KeyCode::Char('u')
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && state.composer.vim_enabled
-                && state.composer.vim.is_normal_mode() =>
-        {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(12);
-            return None;
-        }
-        KeyCode::Char('d')
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && state.composer.vim_enabled
-                && state.composer.vim.is_normal_mode() =>
-        {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(12);
+            apply_scroll_delta(ScrollDelta::HalfPageDown(1), state);
             return None;
         }
         _ => {}
     }
 
-    // Vim mode (powered by `modalkit`): composer is pure chat, `:` opens bottom Ex command bar.
+    // Vim mode (powered by `modalkit`, aligned with `iamb`):
+    // - Focus::Transcript: full Vim history navigation (j/k/gg/G/Ctrl-u/d/f/b/za/search/:/<C-w>j)
+    // - Focus::Composer: full modalkit Vim editing + <C-w>k/j/w focus switching + : Ex bar + / search
     if state.composer.vim_enabled {
+        if state.focus == Focus::Transcript {
+            handle_transcript_vim_key(key, state);
+            return None;
+        }
+
         if key.code == KeyCode::Esc {
             if let Some(ref active) = state.active_stream {
                 active.cancel.notify_waiters();
                 state.status_hint = "正在停止生成…".into();
+                return None;
+            }
+            if state.composer.vim.is_normal_mode() && state.active_search.is_some() {
+                state.active_search = None;
+                state.search_match_lines.clear();
                 return None;
             }
             state.composer.vim.force_normal();
@@ -309,8 +320,9 @@ async fn handle_key(
             return start_chat_turn(trimmed.to_string(), state, client).await;
         }
 
-        if state.composer.vim.handle_key(key) == VimOutcome::OpenCommandBar {
-            state.cmd_bar = Some(CommandBar::default());
+        let effects = state.composer.vim.handle_key(key);
+        for effect in effects {
+            apply_vim_effect(effect, state);
         }
         return None;
     }
@@ -547,7 +559,15 @@ async fn handle_picker_key(key: KeyEvent, state: &mut AppState, client: &ApiClie
             picker.move_up();
             state.picker = Some(picker);
         }
+        KeyCode::Char('k' | 'p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            picker.move_up();
+            state.picker = Some(picker);
+        }
         KeyCode::Down => {
+            picker.move_down();
+            state.picker = Some(picker);
+        }
+        KeyCode::Char('j' | 'n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             picker.move_down();
             state.picker = Some(picker);
         }
@@ -942,6 +962,257 @@ fn apply_sse_event(ev: SseEvent, state: &mut AppState, entry_idx: usize) {
                 content.push_str(&format!("\n\n> 错误: {msg}"));
             }
             *status = MessageStatus::Error;
+        }
+        _ => {}
+    }
+}
+
+fn apply_vim_effect(effect: VimEffect, state: &mut AppState) {
+    match effect {
+        VimEffect::OpenCommandBar => {
+            state.cmd_bar = Some(CommandBar::default());
+        }
+        VimEffect::OpenSearchBar { reverse } => {
+            state.search_bar = Some(SearchBar {
+                query: String::new(),
+                reverse,
+            });
+        }
+        VimEffect::SearchNext { reverse, count } => {
+            jump_to_search_match(state, reverse, count);
+        }
+        VimEffect::Scroll(delta) => {
+            apply_scroll_delta(delta, state);
+        }
+        VimEffect::FocusWindow(dir) => match dir {
+            WindowFocusDir::Up => {
+                state.focus = Focus::Transcript;
+                state.transcript_count = 0;
+                state.transcript_pending = None;
+            }
+            WindowFocusDir::Down => {
+                state.focus = Focus::Composer;
+            }
+            WindowFocusDir::Toggle => {
+                state.focus = match state.focus {
+                    Focus::Composer => Focus::Transcript,
+                    Focus::Transcript => Focus::Composer,
+                };
+                state.transcript_count = 0;
+                state.transcript_pending = None;
+            }
+        },
+        VimEffect::Redraw => {}
+    }
+}
+
+fn apply_scroll_delta(delta: ScrollDelta, state: &mut AppState) {
+    let page = state.last_transcript_height.max(4) as usize;
+    let half = (page / 2).max(2);
+    let max_s = state.last_transcript_max_scroll;
+    match delta {
+        ScrollDelta::Up(n) => {
+            state.scroll_from_bottom = state
+                .scroll_from_bottom
+                .saturating_add(n.min(u16::MAX as usize) as u16)
+                .min(max_s);
+        }
+        ScrollDelta::Down(n) => {
+            state.scroll_from_bottom = state
+                .scroll_from_bottom
+                .saturating_sub(n.min(u16::MAX as usize) as u16);
+        }
+        ScrollDelta::HalfPageUp(n) => {
+            let step = (half * n).min(u16::MAX as usize) as u16;
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(step).min(max_s);
+        }
+        ScrollDelta::HalfPageDown(n) => {
+            let step = (half * n).min(u16::MAX as usize) as u16;
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(step);
+        }
+        ScrollDelta::PageUp(n) => {
+            let step = (page * n).min(u16::MAX as usize) as u16;
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(step).min(max_s);
+        }
+        ScrollDelta::PageDown(n) => {
+            let step = (page * n).min(u16::MAX as usize) as u16;
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(step);
+        }
+        ScrollDelta::Top => {
+            state.scroll_from_bottom = max_s;
+        }
+        ScrollDelta::Bottom => {
+            state.scroll_from_bottom = 0;
+        }
+    }
+}
+
+fn handle_search_bar_key(key: KeyEvent, state: &mut AppState) {
+    let Some(mut sbar) = state.search_bar.take() else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => {}
+        KeyCode::Backspace => {
+            if sbar.query.is_empty() {
+                return;
+            }
+            sbar.query.pop();
+            state.search_bar = Some(sbar);
+        }
+        KeyCode::Enter => {
+            let q = sbar.query.trim().to_string();
+            if q.is_empty() {
+                state.active_search = None;
+                state.search_match_lines.clear();
+            } else {
+                state.active_search = Some(q);
+                state.search_match_idx = if sbar.reverse {
+                    state.search_match_lines.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                scroll_to_current_match(state);
+            }
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            sbar.query.push(c);
+            state.search_bar = Some(sbar);
+        }
+        _ => {
+            state.search_bar = Some(sbar);
+        }
+    }
+}
+
+fn jump_to_search_match(state: &mut AppState, reverse: bool, count: usize) {
+    let len = state.search_match_lines.len();
+    if len == 0 {
+        if state.active_search.is_some() {
+            state.status_hint = "无匹配项".into();
+        }
+        return;
+    }
+    let step = count % len;
+    if reverse {
+        state.search_match_idx = (state.search_match_idx + len - step) % len;
+    } else {
+        state.search_match_idx = (state.search_match_idx + step) % len;
+    }
+    scroll_to_current_match(state);
+}
+
+fn scroll_to_current_match(state: &mut AppState) {
+    let Some(&line_y) = state.search_match_lines.get(state.search_match_idx) else {
+        return;
+    };
+    let max_s = state.last_transcript_max_scroll as usize;
+    let half = (state.last_transcript_height as usize) / 2;
+    let target_top = line_y.saturating_sub(half).min(max_s);
+    state.scroll_from_bottom = max_s.saturating_sub(target_top) as u16;
+}
+
+/// Full Vim navigation while focused on the Transcript pane (aligned with `iamb` message list).
+fn handle_transcript_vim_key(key: KeyEvent, state: &mut AppState) {
+    // Ctrl-based scroll & window-switch keys
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        state.transcript_pending = None;
+        let count = state.transcript_count.max(1);
+        state.transcript_count = 0;
+        match key.code {
+            KeyCode::Char('u') => apply_scroll_delta(ScrollDelta::HalfPageUp(count), state),
+            KeyCode::Char('d') => apply_scroll_delta(ScrollDelta::HalfPageDown(count), state),
+            KeyCode::Char('b') => apply_scroll_delta(ScrollDelta::PageUp(count), state),
+            KeyCode::Char('f') => apply_scroll_delta(ScrollDelta::PageDown(count), state),
+            KeyCode::Char('y') => apply_scroll_delta(ScrollDelta::Up(count), state),
+            KeyCode::Char('e') => apply_scroll_delta(ScrollDelta::Down(count), state),
+            KeyCode::Char('w') => state.transcript_pending = Some('w'),
+            _ => {}
+        }
+        return;
+    }
+
+    if key.code == KeyCode::Esc {
+        state.transcript_count = 0;
+        state.transcript_pending = None;
+        if let Some(ref active) = state.active_stream {
+            active.cancel.notify_waiters();
+            state.status_hint = "正在停止生成…".into();
+        } else if state.active_search.is_some() {
+            state.active_search = None;
+            state.search_match_lines.clear();
+        } else {
+            state.focus = Focus::Composer;
+        }
+        return;
+    }
+
+    // Handle pending multi-key sequences (`gg`, `za`/`zo`/`zc`, `<C-w>j/w/p`)
+    if let Some(p) = state.transcript_pending.take() {
+        state.transcript_count = 0;
+        match (p, key.code) {
+            ('g', KeyCode::Char('g')) => apply_scroll_delta(ScrollDelta::Top, state),
+            ('z', KeyCode::Char('a')) => {
+                state.show_reasoning = !state.show_reasoning;
+            }
+            ('z', KeyCode::Char('o')) => {
+                state.show_reasoning = true;
+            }
+            ('z', KeyCode::Char('c')) => {
+                state.show_reasoning = false;
+            }
+            ('w', KeyCode::Char('j' | 'w' | 'p')) | ('w', KeyCode::Down) => {
+                state.focus = Focus::Composer;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Accumulate numeric count prefix (e.g. `10j`, `5k`)
+    if let KeyCode::Char(d @ '0'..='9') = key.code {
+        if d != '0' || state.transcript_count > 0 {
+            let digit = (d as u8 - b'0') as usize;
+            state.transcript_count = state
+                .transcript_count
+                .saturating_mul(10)
+                .saturating_add(digit)
+                .min(9999);
+            return;
+        }
+    }
+
+    let count = state.transcript_count.max(1);
+    state.transcript_count = 0;
+
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => apply_scroll_delta(ScrollDelta::Down(count), state),
+        KeyCode::Char('k') | KeyCode::Up => apply_scroll_delta(ScrollDelta::Up(count), state),
+        KeyCode::Char('g') => state.transcript_pending = Some('g'),
+        KeyCode::Char('z') => state.transcript_pending = Some('z'),
+        KeyCode::Char('G') => apply_scroll_delta(ScrollDelta::Bottom, state),
+        KeyCode::Char(':') => state.cmd_bar = Some(CommandBar::default()),
+        KeyCode::Char('/') => {
+            state.search_bar = Some(SearchBar {
+                query: String::new(),
+                reverse: false,
+            });
+        }
+        KeyCode::Char('?') => {
+            state.search_bar = Some(SearchBar {
+                query: String::new(),
+                reverse: true,
+            });
+        }
+        KeyCode::Char('n') => jump_to_search_match(state, false, count),
+        KeyCode::Char('N') => jump_to_search_match(state, true, count),
+        // iamb signature ergonomics: pressing i/a/o/I/A in message list jumps straight into Composer Insert!
+        KeyCode::Char('i' | 'a' | 'o' | 'I' | 'A') => {
+            state.focus = Focus::Composer;
+            let _ = state.composer.vim.handle_key(key);
+        }
+        KeyCode::Enter => {
+            state.focus = Focus::Composer;
         }
         _ => {}
     }
