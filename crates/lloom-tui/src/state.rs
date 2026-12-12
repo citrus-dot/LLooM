@@ -305,17 +305,25 @@ pub struct PickerModal {
 
 impl PickerModal {
     pub fn filtered(&self) -> Vec<(usize, &PickerOption)> {
-        let q = self.filter.trim().to_ascii_lowercase();
-        self.options
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| {
-                q.is_empty()
-                    || o.label.to_ascii_lowercase().contains(&q)
-                    || o.detail.to_ascii_lowercase().contains(&q)
-                    || o.id.to_ascii_lowercase().contains(&q)
-            })
-            .collect()
+        use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+        use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+        let q = self.filter.trim();
+        if q.is_empty() {
+            return self.options.iter().enumerate().collect();
+        }
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+        let mut buf = Vec::new();
+        let mut scored: Vec<(u32, usize, &PickerOption)> = Vec::new();
+        for (idx, opt) in self.options.iter().enumerate() {
+            let combined = format!("{} {} {}", opt.label, opt.detail, opt.id);
+            if let Some(score) = pattern.score(Utf32Str::new(&combined, &mut buf), &mut matcher) {
+                scored.push((score, idx, opt));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, idx, opt)| (idx, opt)).collect()
     }
 
     pub fn move_up(&mut self) {

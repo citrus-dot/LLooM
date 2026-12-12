@@ -107,58 +107,86 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
 ];
 
-/// Fuzzy subsequence match (fzf-style): returns true if every char in `needle`
-/// appears in `haystack` in order, along with a lower-is-better rank score.
-fn fuzzy_score(needle: &str, haystack: &str) -> Option<usize> {
-    if haystack.starts_with(needle) {
-        return Some(0);
-    }
-    if let Some(pos) = haystack.find(needle) {
-        return Some(10 + pos);
-    }
-    let mut h_chars = haystack.chars().enumerate();
-    let mut first_pos = None;
-    let mut last_pos = 0usize;
-    let mut gaps = 0usize;
-    for nc in needle.chars() {
-        let mut found = None;
-        for (idx, hc) in h_chars.by_ref() {
-            if hc == nc {
-                found = Some(idx);
-                break;
-            }
-        }
-        let pos = found?;
-        if first_pos.is_none() {
-            first_pos = Some(pos);
-        } else if pos > last_pos + 1 {
-            gaps += pos - last_pos - 1;
-        }
-        last_pos = pos;
-    }
-    Some(100 + gaps * 4 + first_pos.unwrap_or(0))
+#[derive(Debug, Clone)]
+pub struct CommandMatch {
+    pub spec: &'static SlashCommandSpec,
+    /// Character indices inside `spec.name` (without leading `/`) matched by `nucleo-matcher`.
+    pub name_indices: Vec<u32>,
 }
 
-pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
-    let q = prefix.trim().to_ascii_lowercase();
+/// Match slash/Ex commands using `nucleo-matcher` (Helix's fzf-style fuzzy matcher),
+/// returning results ordered by match score along with matched character indices.
+pub fn match_commands_with_indices(prefix: &str) -> Vec<CommandMatch> {
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+    use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+    let q = prefix.trim();
     let needle = q
         .strip_prefix('/')
         .or_else(|| q.strip_prefix(':'))
-        .unwrap_or(&q);
+        .unwrap_or(q);
     if needle.is_empty() {
-        return SLASH_COMMANDS.iter().collect();
+        return SLASH_COMMANDS
+            .iter()
+            .map(|spec| CommandMatch {
+                spec,
+                name_indices: Vec::new(),
+            })
+            .collect();
     }
-    let mut scored: Vec<(usize, usize, &'static SlashCommandSpec)> = Vec::new();
-    for (idx, cmd) in SLASH_COMMANDS.iter().enumerate() {
-        let name = cmd.name.trim_start_matches('/');
-        if let Some(score) = fuzzy_score(needle, name) {
-            scored.push((score, idx, cmd));
-        } else if cmd.description.to_ascii_lowercase().contains(needle) {
-            scored.push((500, idx, cmd));
+
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(needle, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, usize, CommandMatch)> = Vec::new();
+
+    for (idx, spec) in SLASH_COMMANDS.iter().enumerate() {
+        let name = spec.name.trim_start_matches('/');
+        let mut indices = Vec::new();
+        if let Some(score) = pattern.indices(
+            Utf32Str::new(name, &mut buf),
+            &mut matcher,
+            &mut indices,
+        ) {
+            indices.sort_unstable();
+            indices.dedup();
+            // Boost exact prefix matches above subsequence matches for predictable UX.
+            let boosted = if name.starts_with(&needle.to_ascii_lowercase()) {
+                score.saturating_add(10_000)
+            } else {
+                score
+            };
+            scored.push((
+                boosted,
+                idx,
+                CommandMatch {
+                    spec,
+                    name_indices: indices,
+                },
+            ));
+        } else if let Some(desc_score) =
+            pattern.score(Utf32Str::new(spec.description, &mut buf), &mut matcher)
+        {
+            scored.push((
+                desc_score / 4,
+                idx,
+                CommandMatch {
+                    spec,
+                    name_indices: Vec::new(),
+                },
+            ));
         }
     }
-    scored.sort_by_key(|&(score, idx, _)| (score, idx));
-    scored.into_iter().map(|(_, _, cmd)| cmd).collect()
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, m)| m).collect()
+}
+
+pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
+    match_commands_with_indices(prefix)
+        .into_iter()
+        .map(|m| m.spec)
+        .collect()
 }
 
 pub enum CommandEffect {

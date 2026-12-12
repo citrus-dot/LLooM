@@ -1,6 +1,6 @@
 //! Codex / Antigravity style inline ratatui rendering (no fullscreen, no top header bar).
 
-use crate::commands::match_commands;
+use crate::commands::{match_commands_with_indices, CommandMatch};
 use crate::state::{AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -288,12 +288,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     // Command completion popup: triggered by bottom `:` bar in Vim mode, or `/` in standard mode.
     let (cmd_matches, cmd_selected, cmd_sigil) = if let Some(ref bar) = state.cmd_bar {
         if !bar.input.contains(' ') {
-            (match_commands(&bar.input), bar.selected, ':')
+            (match_commands_with_indices(&bar.input), bar.selected, ':')
         } else {
             (Vec::new(), 0, ':')
         }
     } else if let Some(prefix) = state.composer.slash_prefix() {
-        (match_commands(prefix), state.slash_selected, '/')
+        (match_commands_with_indices(prefix), state.slash_selected, '/')
     } else {
         (Vec::new(), 0, '/')
     };
@@ -481,7 +481,7 @@ pub fn format_assistant_footer(
 fn render_command_popup(
     frame: &mut Frame,
     area: Rect,
-    matches: &[&crate::commands::SlashCommandSpec],
+    matches: &[CommandMatch],
     selected: usize,
     sigil: char,
     pal: &Palette,
@@ -500,7 +500,8 @@ fn render_command_popup(
     let rows: Vec<Line<'static>> = matches[start..start + visible_count]
         .iter()
         .enumerate()
-        .map(|(i, cmd)| {
+        .map(|(i, m)| {
+            let cmd = m.spec;
             let is_sel = start + i == sel;
             let prefix = if is_sel { "▸ " } else { "  " };
             let name_style = if is_sel {
@@ -510,17 +511,31 @@ fn render_command_popup(
             } else {
                 Style::default().fg(pal.primary)
             };
+            let match_style = Style::default()
+                .fg(pal.warn)
+                .add_modifier(Modifier::BOLD);
             let desc_style = if is_sel {
                 Style::default().fg(pal.text)
             } else {
                 Style::default().fg(pal.muted)
             };
-            let display_name = format!("{sigil}{}", cmd.name.trim_start_matches('/'));
-            Line::from(vec![
+            let bare_name = cmd.name.trim_start_matches('/');
+            let mut spans = vec![
                 Span::styled(prefix.to_string(), name_style),
-                Span::styled(format!("{display_name:<12}"), name_style),
-                Span::styled(cmd.description.to_string(), desc_style),
-            ])
+                Span::styled(sigil.to_string(), name_style),
+            ];
+            for (ci, ch) in bare_name.chars().enumerate() {
+                let st = if m.name_indices.binary_search(&(ci as u32)).is_ok() {
+                    match_style
+                } else {
+                    name_style
+                };
+                spans.push(Span::styled(ch.to_string(), st));
+            }
+            let pad = 11usize.saturating_sub(bare_name.chars().count());
+            spans.push(Span::raw(" ".repeat(pad.max(1))));
+            spans.push(Span::styled(cmd.description.to_string(), desc_style));
+            Line::from(spans)
         })
         .collect();
     let popup_h = (visible_count as u16) + 2;
