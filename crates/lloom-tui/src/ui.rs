@@ -58,22 +58,19 @@ pub fn welcome_lines(state: &AppState) -> Vec<Line<'static>> {
     } else {
         Span::styled("○ offline", Style::default().fg(pal.error))
     };
-    vec![
-        Line::from(vec![
-            Span::styled(
-                "◆ LLooM ",
-                Style::default()
-                    .fg(pal.primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{}  ", state.server_url), Style::default().fg(pal.muted)),
-            conn,
-        ]),
-        Line::from(Span::styled(
-            "  直接输入开始对话，或输入 / 调出指令面板（/model · /resume · /usage · /budget · /help）",
+    vec![Line::from(vec![
+        Span::styled(
+            "◆ LLooM ",
+            Style::default()
+                .fg(pal.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{}  ", state.server_url),
             Style::default().fg(pal.muted),
-        )),
-    ]
+        ),
+        conn,
+    ])]
 }
 
 /// Format a completed `TranscriptEntry` into styled lines for native scrollback (`insert_before`).
