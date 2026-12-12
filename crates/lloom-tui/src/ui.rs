@@ -707,7 +707,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
             ));
         } else {
             spans.push(Span::styled(
-                " · / 指令 · /vim 开启Vim · Shift+Enter 换行 · Ctrl+C 退出",
+                " · / 指令 · Shift+Enter 换行 · Ctrl+C 退出",
                 Style::default().fg(pal.muted),
             ));
         }
