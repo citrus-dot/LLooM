@@ -2143,6 +2143,7 @@ dependencies = [
 name = "lloom-tui"
 version = "3.0.2"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "crossterm 0.28.1",
  "futures-util",

@@ -1011,6 +1011,7 @@ pub async fn apply_picker_selection(
                         state.push_entry(TranscriptEntry::Assistant {
                             content: msg.content,
                             reasoning,
+                            reasoning_expanded: None,
                             plan: None,
                             meta,
                             status: MessageStatus::Done,

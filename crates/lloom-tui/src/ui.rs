@@ -105,6 +105,21 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let mut lines: Vec<Line<'static>> = Vec::new();
 
+    let mut entry_raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.transcript.len());
+    let selected_idx = if state.focus == Focus::Transcript && !state.transcript.is_empty() {
+        let clamped = state
+            .selected_entry
+            .map(|i| i.min(state.transcript.len() - 1))
+            .unwrap_or(state.transcript.len() - 1);
+        state.selected_entry = Some(clamped);
+        Some(clamped)
+    } else {
+        if state.transcript.is_empty() {
+            state.selected_entry = None;
+        }
+        None
+    };
+
     if state.transcript.is_empty() {
         let conn = if state.connected {
             Span::styled(
@@ -129,8 +144,35 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
             conn,
         ]));
     } else {
-        for entry in &state.transcript {
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        for (idx, entry) in state.transcript.iter().enumerate() {
+            let start = lines.len();
             format_entry_lines(entry, state.show_reasoning, spin, pal, &mut lines);
+            let end = lines.len();
+            entry_raw_ranges.push((start, end));
+
+            if selected_idx == Some(idx) {
+                let sel_bg = if no_color {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default().bg(Color::Rgb(36, 40, 59))
+                };
+                for line in &mut lines[start..end] {
+                    if line.spans.is_empty() {
+                        continue;
+                    }
+                    line.spans.insert(
+                        0,
+                        Span::styled(
+                            "▎",
+                            Style::default()
+                                .fg(pal.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    );
+                    line.style = line.style.patch(sel_bg);
+                }
+            }
         }
     }
 
@@ -144,8 +186,10 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
 
     let inner_width = area.width.saturating_sub(1).max(1) as usize;
     let mut total_visual_lines: usize = 0;
+    let mut raw_to_visual_start: Vec<usize> = Vec::with_capacity(lines.len() + 1);
     let mut match_lines: Vec<usize> = Vec::new();
     for line in &mut lines {
+        raw_to_visual_start.push(total_visual_lines);
         if let Some(ref needle) = search_needle {
             let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
             if plain.to_ascii_lowercase().contains(needle) {
@@ -156,12 +200,46 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
         let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
         total_visual_lines += w.div_ceil(inner_width).max(1);
     }
+    raw_to_visual_start.push(total_visual_lines);
 
-    let max_scroll = total_visual_lines.saturating_sub(area.height as usize);
+    state.entry_line_ranges = entry_raw_ranges
+        .into_iter()
+        .map(|(s, e)| {
+            // Skip the leading blank spacer line when computing the entry's visible top.
+            let content_s = if s + 1 < e && lines[s].spans.is_empty() {
+                s + 1
+            } else {
+                s
+            };
+            (raw_to_visual_start[content_s], raw_to_visual_start[e])
+        })
+        .collect();
+
+    let viewport_h = area.height.max(1) as usize;
+    let max_scroll = total_visual_lines.saturating_sub(viewport_h);
     state.last_transcript_height = area.height.max(1);
     state.last_transcript_max_scroll = max_scroll.min(u16::MAX as usize) as u16;
     state.scroll_from_bottom = state.scroll_from_bottom.min(state.last_transcript_max_scroll);
     state.search_match_lines = match_lines;
+
+    if state.scroll_to_selected {
+        state.scroll_to_selected = false;
+        if let Some(idx) = selected_idx {
+            if let Some(&(entry_top, entry_bottom)) = state.entry_line_ranges.get(idx) {
+                let cur_top = max_scroll.saturating_sub(state.scroll_from_bottom as usize);
+                let cur_bottom = cur_top + viewport_h;
+                let entry_h = entry_bottom.saturating_sub(entry_top);
+                let new_top = if entry_h >= viewport_h || entry_top < cur_top {
+                    entry_top.min(max_scroll)
+                } else if entry_bottom > cur_bottom {
+                    entry_bottom.saturating_sub(viewport_h).min(max_scroll)
+                } else {
+                    cur_top
+                };
+                state.scroll_from_bottom = max_scroll.saturating_sub(new_top) as u16;
+            }
+        }
+    }
 
     let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom as usize) as u16;
 
@@ -240,10 +318,12 @@ fn format_entry_lines(
         TranscriptEntry::Assistant {
             content,
             reasoning,
+            reasoning_expanded,
             plan,
             meta,
             status,
         } => {
+            let reasoning_open = reasoning_expanded.unwrap_or(show_reasoning);
             lines.push(Line::default());
             if let Some(plan) = plan {
                 if !plan.sub_tasks.is_empty() {
@@ -288,7 +368,7 @@ fn format_entry_lines(
             }
 
             if !reasoning.is_empty() {
-                if show_reasoning {
+                if reasoning_open {
                     lines.push(Line::from(Span::styled(
                         "  ▾ 思考过程（Ctrl+O 折叠）",
                         Style::default().fg(pal.muted),
@@ -748,7 +828,11 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
     let mut spans: Vec<Span<'static>> = Vec::new();
     if state.composer.vim_enabled {
         let (label, mode_color) = if state.focus == Focus::Transcript {
-            let mut tag = "NORMAL · TRANSCRIPT".to_string();
+            let mut tag = if let Some(idx) = state.selected_entry {
+                format!("NORMAL · MSG {}/{}", idx + 1, state.transcript.len())
+            } else {
+                "NORMAL · TRANSCRIPT".to_string()
+            };
             if state.transcript_count > 0 {
                 tag.push_str(&format!(" {}", state.transcript_count));
             }
@@ -772,6 +856,18 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
             format!(" [{label}]"),
             Style::default()
                 .fg(mode_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if state.focus == Focus::Transcript {
+        let tag = if let Some(idx) = state.selected_entry {
+            format!(" [MSG {}/{}]", idx + 1, state.transcript.len())
+        } else {
+            " [TRANSCRIPT]".to_string()
+        };
+        spans.push(Span::styled(
+            tag,
+            Style::default()
+                .fg(pal.accent)
                 .add_modifier(Modifier::BOLD),
         ));
     }

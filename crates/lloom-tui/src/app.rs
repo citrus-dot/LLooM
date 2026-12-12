@@ -247,7 +247,10 @@ async fn handle_key(
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
         state.transcript.clear();
+        state.selected_entry = None;
+        state.entry_line_ranges.clear();
         state.scroll_from_bottom = 0;
+        state.focus_composer();
         return None;
     }
 
@@ -261,17 +264,28 @@ async fn handle_key(
             apply_scroll_delta(ScrollDelta::HalfPageDown(1), state);
             return None;
         }
+        KeyCode::Up
+            if key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+                && state.focus == Focus::Composer =>
+        {
+            state.focus_transcript();
+            return None;
+        }
         _ => {}
     }
 
+    // Message-level selection & navigation when Transcript pane is focused (works in both Vim and standard modes).
+    if state.focus == Focus::Transcript {
+        handle_transcript_key(key, state);
+        return None;
+    }
+
     // Vim mode (powered by `modalkit`, aligned with `iamb`):
-    // - Focus::Transcript: full Vim history navigation (j/k/gg/G/Ctrl-u/d/f/b/za/search/:/<C-w>j)
+    // - Focus::Transcript: message-level selection + full Vim navigation (j/k/h/l/gg/G/y/r/za/search/:/<C-w>j)
     // - Focus::Composer: full modalkit Vim editing + <C-w>k/j/w focus switching + : Ex bar + / search
     if state.composer.vim_enabled {
-        if state.focus == Focus::Transcript {
-            handle_transcript_vim_key(key, state);
-            return None;
-        }
 
         if key.code == KeyCode::Esc {
             if let Some(ref active) = state.active_stream {
@@ -692,6 +706,7 @@ async fn start_chat_turn(
     state.push_entry(TranscriptEntry::Assistant {
         content: String::new(),
         reasoning: String::new(),
+        reasoning_expanded: None,
         plan: None,
         meta: ResponseMeta::default(),
         status: MessageStatus::Streaming,
@@ -834,6 +849,7 @@ fn apply_sse_event(ev: SseEvent, state: &mut AppState, entry_idx: usize) {
         plan,
         meta,
         status,
+        ..
     }) = state.transcript.get_mut(entry_idx)
     else {
         return;
@@ -986,21 +1002,15 @@ fn apply_vim_effect(effect: VimEffect, state: &mut AppState) {
         }
         VimEffect::FocusWindow(dir) => match dir {
             WindowFocusDir::Up => {
-                state.focus = Focus::Transcript;
-                state.transcript_count = 0;
-                state.transcript_pending = None;
+                state.focus_transcript();
             }
             WindowFocusDir::Down => {
-                state.focus = Focus::Composer;
+                state.focus_composer();
             }
-            WindowFocusDir::Toggle => {
-                state.focus = match state.focus {
-                    Focus::Composer => Focus::Transcript,
-                    Focus::Transcript => Focus::Composer,
-                };
-                state.transcript_count = 0;
-                state.transcript_pending = None;
-            }
+            WindowFocusDir::Toggle => match state.focus {
+                Focus::Composer => state.focus_transcript(),
+                Focus::Transcript => state.focus_composer(),
+            },
         },
         VimEffect::Redraw => {}
     }
@@ -1112,8 +1122,8 @@ fn scroll_to_current_match(state: &mut AppState) {
     state.scroll_from_bottom = max_s.saturating_sub(target_top) as u16;
 }
 
-/// Full Vim navigation while focused on the Transcript pane (aligned with `iamb` message list).
-fn handle_transcript_vim_key(key: KeyEvent, state: &mut AppState) {
+/// Message-level selection & Vim navigation while focused on the Transcript pane (aligned with `iamb`).
+fn handle_transcript_key(key: KeyEvent, state: &mut AppState) {
     // Ctrl-based scroll & window-switch keys
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         state.transcript_pending = None;
@@ -1142,7 +1152,7 @@ fn handle_transcript_vim_key(key: KeyEvent, state: &mut AppState) {
             state.active_search = None;
             state.search_match_lines.clear();
         } else {
-            state.focus = Focus::Composer;
+            state.focus_composer();
         }
         return;
     }
@@ -1151,25 +1161,19 @@ fn handle_transcript_vim_key(key: KeyEvent, state: &mut AppState) {
     if let Some(p) = state.transcript_pending.take() {
         state.transcript_count = 0;
         match (p, key.code) {
-            ('g', KeyCode::Char('g')) => apply_scroll_delta(ScrollDelta::Top, state),
-            ('z', KeyCode::Char('a')) => {
-                state.show_reasoning = !state.show_reasoning;
-            }
-            ('z', KeyCode::Char('o')) => {
-                state.show_reasoning = true;
-            }
-            ('z', KeyCode::Char('c')) => {
-                state.show_reasoning = false;
-            }
+            ('g', KeyCode::Char('g')) => select_entry_first(state),
+            ('z', KeyCode::Char('a')) => set_selected_reasoning(state, None),
+            ('z', KeyCode::Char('o')) => set_selected_reasoning(state, Some(true)),
+            ('z', KeyCode::Char('c')) => set_selected_reasoning(state, Some(false)),
             ('w', KeyCode::Char('j' | 'w' | 'p')) | ('w', KeyCode::Down) => {
-                state.focus = Focus::Composer;
+                state.focus_composer();
             }
             _ => {}
         }
         return;
     }
 
-    // Accumulate numeric count prefix (e.g. `10j`, `5k`)
+    // Accumulate numeric count prefix (e.g. `3j`, `5k`)
     if let KeyCode::Char(d @ '0'..='9') = key.code {
         if d != '0' || state.transcript_count > 0 {
             let digit = (d as u8 - b'0') as usize;
@@ -1186,11 +1190,24 @@ fn handle_transcript_vim_key(key: KeyEvent, state: &mut AppState) {
     state.transcript_count = 0;
 
     match key.code {
-        KeyCode::Char('j') | KeyCode::Down => apply_scroll_delta(ScrollDelta::Down(count), state),
-        KeyCode::Char('k') | KeyCode::Up => apply_scroll_delta(ScrollDelta::Up(count), state),
+        KeyCode::Char('j') | KeyCode::Down => select_entry_down(state, count),
+        KeyCode::Char('k') | KeyCode::Up => select_entry_up(state, count),
+        KeyCode::Char('h') | KeyCode::Left => {
+            if !set_selected_reasoning_if_present(state, false) {
+                apply_scroll_delta(ScrollDelta::Up(count), state);
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            if !set_selected_reasoning_if_present(state, true) {
+                apply_scroll_delta(ScrollDelta::Down(count), state);
+            }
+        }
+        KeyCode::Home => select_entry_first(state),
+        KeyCode::End | KeyCode::Char('G') => select_entry_last(state),
         KeyCode::Char('g') => state.transcript_pending = Some('g'),
         KeyCode::Char('z') => state.transcript_pending = Some('z'),
-        KeyCode::Char('G') => apply_scroll_delta(ScrollDelta::Bottom, state),
+        KeyCode::Char('y') => yank_selected_entry(state),
+        KeyCode::Char('r') => quote_selected_entry_to_composer(state),
         KeyCode::Char(':') => state.cmd_bar = Some(CommandBar::default()),
         KeyCode::Char('/') => {
             state.search_bar = Some(SearchBar {
@@ -1208,12 +1225,240 @@ fn handle_transcript_vim_key(key: KeyEvent, state: &mut AppState) {
         KeyCode::Char('N') => jump_to_search_match(state, true, count),
         // iamb signature ergonomics: pressing i/a/o/I/A in message list jumps straight into Composer Insert!
         KeyCode::Char('i' | 'a' | 'o' | 'I' | 'A') => {
-            state.focus = Focus::Composer;
-            let _ = state.composer.vim.handle_key(key);
+            state.focus_composer();
+            if state.composer.vim_enabled {
+                let _ = state.composer.vim.handle_key(key);
+            }
         }
         KeyCode::Enter => {
-            state.focus = Focus::Composer;
+            state.focus_composer();
         }
         _ => {}
+    }
+}
+
+fn select_entry_up(state: &mut AppState, count: usize) {
+    if state.transcript.is_empty() {
+        apply_scroll_delta(ScrollDelta::Up(count), state);
+        return;
+    }
+    let last = state.transcript.len() - 1;
+    let cur = state.selected_entry.unwrap_or(last).min(last);
+    let next = cur.saturating_sub(count);
+    state.selected_entry = Some(next);
+    state.scroll_to_selected = true;
+}
+
+fn select_entry_down(state: &mut AppState, count: usize) {
+    if state.transcript.is_empty() {
+        apply_scroll_delta(ScrollDelta::Down(count), state);
+        return;
+    }
+    let last = state.transcript.len() - 1;
+    let cur = state.selected_entry.unwrap_or(last).min(last);
+    if cur == last && state.scroll_from_bottom > 0 {
+        // Already on the last message: allow scrolling down to read the bottom of a long message.
+        apply_scroll_delta(ScrollDelta::Down(count), state);
+        return;
+    }
+    let next = (cur + count).min(last);
+    state.selected_entry = Some(next);
+    state.scroll_to_selected = true;
+}
+
+fn select_entry_first(state: &mut AppState) {
+    if !state.transcript.is_empty() {
+        state.selected_entry = Some(0);
+        state.scroll_to_selected = true;
+    }
+    apply_scroll_delta(ScrollDelta::Top, state);
+}
+
+fn select_entry_last(state: &mut AppState) {
+    if !state.transcript.is_empty() {
+        state.selected_entry = Some(state.transcript.len() - 1);
+        state.scroll_to_selected = true;
+    }
+    apply_scroll_delta(ScrollDelta::Bottom, state);
+}
+
+/// Sets or toggles reasoning fold on the selected Assistant message (`None` = toggle).
+/// Falls back to global `show_reasoning` if the selected entry has no reasoning.
+fn set_selected_reasoning(state: &mut AppState, open: Option<bool>) {
+    let global = state.show_reasoning;
+    if let Some(idx) = state.selected_entry {
+        if let Some(TranscriptEntry::Assistant {
+            reasoning,
+            reasoning_expanded,
+            ..
+        }) = state.transcript.get_mut(idx)
+        {
+            if !reasoning.is_empty() {
+                let next = open.unwrap_or(!reasoning_expanded.unwrap_or(global));
+                *reasoning_expanded = Some(next);
+                state.status_hint = if next {
+                    format!("第 {} 条思考过程: 展开", idx + 1)
+                } else {
+                    format!("第 {} 条思考过程: 折叠", idx + 1)
+                };
+                return;
+            }
+        }
+    }
+    state.show_reasoning = open.unwrap_or(!state.show_reasoning);
+    state.status_hint = if state.show_reasoning {
+        "思考过程: 展开".into()
+    } else {
+        "思考过程: 折叠".into()
+    };
+}
+
+/// Only acts if the selected entry is an Assistant message with reasoning; returns true if handled.
+fn set_selected_reasoning_if_present(state: &mut AppState, open: bool) -> bool {
+    let Some(idx) = state.selected_entry else {
+        return false;
+    };
+    let Some(TranscriptEntry::Assistant {
+        reasoning,
+        reasoning_expanded,
+        ..
+    }) = state.transcript.get_mut(idx)
+    else {
+        return false;
+    };
+    if reasoning.is_empty() {
+        return false;
+    }
+    *reasoning_expanded = Some(open);
+    state.status_hint = if open {
+        format!("第 {} 条思考过程: 展开", idx + 1)
+    } else {
+        format!("第 {} 条思考过程: 折叠", idx + 1)
+    };
+    true
+}
+
+fn yank_selected_entry(state: &mut AppState) {
+    let Some(idx) = state.selected_entry else {
+        return;
+    };
+    let Some(entry) = state.transcript.get(idx) else {
+        return;
+    };
+    let text = entry.copyable_text();
+    if text.is_empty() {
+        state.status_hint = "选中消息为空".into();
+        return;
+    }
+    if copy_to_clipboard_osc52(&text).is_ok() {
+        state.status_hint = format!("已复制第 {} 条消息 ({} 字)", idx + 1, text.chars().count());
+    } else {
+        state.status_hint = "复制失败".into();
+    }
+}
+
+fn quote_selected_entry_to_composer(state: &mut AppState) {
+    let Some(idx) = state.selected_entry else {
+        return;
+    };
+    let Some(entry) = state.transcript.get(idx) else {
+        return;
+    };
+    let quoted = entry.quote_for_composer();
+    state.composer.set_text(quoted);
+    state.focus_composer();
+    if state.composer.vim_enabled {
+        state.composer.vim.enter_insert();
+    }
+}
+
+/// Copies `text` to the terminal clipboard via OSC 52 (works locally, in tmux, and over SSH).
+fn copy_to_clipboard_osc52(text: &str) -> std::io::Result<()> {
+    use base64::Engine;
+    use std::io::Write;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut out = std::io::stdout();
+    write!(out, "\x1b]52;c;{encoded}\x07")?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ResponseMeta;
+
+    #[test]
+    fn transcript_message_level_selection_and_actions() {
+        let mut state = AppState::new("http://127.0.0.1:8080".into(), None, true);
+        state.push_entry(TranscriptEntry::User {
+            content: "hello".into(),
+        });
+        state.push_entry(TranscriptEntry::Assistant {
+            content: "world".into(),
+            reasoning: "thinking...".into(),
+            reasoning_expanded: None,
+            plan: None,
+            meta: ResponseMeta::default(),
+            status: MessageStatus::Done,
+        });
+        state.push_entry(TranscriptEntry::User {
+            content: "second".into(),
+        });
+
+        state.focus_transcript();
+        assert_eq!(state.focus, Focus::Transcript);
+        assert_eq!(state.selected_entry, Some(2));
+
+        // Up / k moves to message 1 (Assistant)
+        handle_transcript_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &mut state);
+        assert_eq!(state.selected_entry, Some(1));
+
+        // Right / l expands reasoning on selected Assistant message only
+        handle_transcript_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut state,
+        );
+        if let TranscriptEntry::Assistant {
+            reasoning_expanded, ..
+        } = &state.transcript[1]
+        {
+            assert_eq!(*reasoning_expanded, Some(true));
+        } else {
+            panic!("expected assistant entry");
+        }
+
+        // Left / h collapses reasoning on selected Assistant message
+        handle_transcript_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut state);
+        if let TranscriptEntry::Assistant {
+            reasoning_expanded, ..
+        } = &state.transcript[1]
+        {
+            assert_eq!(*reasoning_expanded, Some(false));
+        }
+
+        // gg jumps to first message, G jumps to last
+        handle_transcript_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &mut state,
+        );
+        handle_transcript_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &mut state,
+        );
+        assert_eq!(state.selected_entry, Some(0));
+
+        handle_transcript_key(
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            &mut state,
+        );
+        assert_eq!(state.selected_entry, Some(2));
+
+        // r loads User message into composer and focuses Composer
+        handle_transcript_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut state,
+        );
+        assert_eq!(state.focus, Focus::Composer);
+        assert_eq!(state.composer.display_text(), "second");
     }
 }

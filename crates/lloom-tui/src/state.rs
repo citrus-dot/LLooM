@@ -48,6 +48,8 @@ pub enum TranscriptEntry {
     Assistant {
         content: String,
         reasoning: String,
+        /// Per-message reasoning fold override (`None` follows global `show_reasoning`).
+        reasoning_expanded: Option<bool>,
         plan: Option<PlanView>,
         meta: ResponseMeta,
         status: MessageStatus,
@@ -57,6 +59,46 @@ pub enum TranscriptEntry {
         lines: Vec<String>,
         is_error: bool,
     },
+}
+
+impl TranscriptEntry {
+    pub fn copyable_text(&self) -> String {
+        match self {
+            TranscriptEntry::User { content } => content.clone(),
+            TranscriptEntry::Assistant { content, .. } => content.clone(),
+            TranscriptEntry::System { title, lines, .. } => {
+                if lines.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{title}\n{}", lines.join("\n"))
+                }
+            }
+        }
+    }
+
+    pub fn quote_for_composer(&self) -> String {
+        match self {
+            TranscriptEntry::User { content } => content.clone(),
+            TranscriptEntry::Assistant { content, .. } => content
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n\n",
+            TranscriptEntry::System { title, lines, .. } => {
+                let body = if lines.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{title}\n{}", lines.join("\n"))
+                };
+                body.lines()
+                    .map(|l| format!("> {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n\n"
+            }
+        }
+    }
 }
 
 /// Bottom Ex command line (`:...`), modeled after Vim and `iamb`.
@@ -436,6 +478,12 @@ pub struct AppState {
     /// Transcript-focus Vim numeric prefix (e.g. `10j`) and pending multi-key (`g`, `z`, `Ctrl+W`).
     pub transcript_count: usize,
     pub transcript_pending: Option<char>,
+    /// Selected message index when `focus == Focus::Transcript` (iamb-style message selection).
+    pub selected_entry: Option<usize>,
+    /// Visual line `[start, end)` ranges for each `transcript` entry from the last render.
+    pub entry_line_ranges: Vec<(usize, usize)>,
+    /// When true, next render adjusts `scroll_from_bottom` so `selected_entry` is in view.
+    pub scroll_to_selected: bool,
     pub last_transcript_height: u16,
     pub last_transcript_max_scroll: u16,
     pub picker: Option<PickerModal>,
@@ -476,6 +524,9 @@ impl AppState {
             search_match_idx: 0,
             transcript_count: 0,
             transcript_pending: None,
+            selected_entry: None,
+            entry_line_ranges: Vec::new(),
+            scroll_to_selected: false,
             last_transcript_height: 20,
             last_transcript_max_scroll: 0,
             picker: None,
@@ -519,6 +570,26 @@ impl AppState {
 
     pub fn active_model_label(&self) -> &str {
         self.pinned_model.as_deref().unwrap_or("auto")
+    }
+
+    pub fn focus_transcript(&mut self) {
+        self.focus = Focus::Transcript;
+        self.transcript_count = 0;
+        self.transcript_pending = None;
+        if !self.transcript.is_empty() {
+            let max_idx = self.transcript.len() - 1;
+            let idx = self.selected_entry.map(|i| i.min(max_idx)).unwrap_or(max_idx);
+            self.selected_entry = Some(idx);
+            self.scroll_to_selected = true;
+        } else {
+            self.selected_entry = None;
+        }
+    }
+
+    pub fn focus_composer(&mut self) {
+        self.focus = Focus::Composer;
+        self.transcript_count = 0;
+        self.transcript_pending = None;
     }
 }
 
