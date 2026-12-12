@@ -10,20 +10,23 @@ use crate::state::{
     TranscriptEntry,
 };
 use crate::ui;
+use crossterm::cursor::MoveTo;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
+use crossterm::style::{
+    Attribute, Color as CtColor, Print, ResetColor, SetAttribute, SetForegroundColor,
+};
 use crossterm::terminal::{Clear as TermClear, ClearType};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
+use ratatui::style::{Color as RtColor, Modifier};
 use ratatui::text::Line;
-use ratatui::widgets::{Paragraph, Widget, Wrap};
-use ratatui::Terminal;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use serde_json::{json, Value};
-use std::io::{stdout, Stdout};
+use std::io::{stdout, Stdout, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
-use unicode_width::UnicodeWidthChar;
 
 pub async fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -130,28 +133,18 @@ pub async fn run(
     Ok(())
 }
 
-fn wrapped_rows(line: &Line<'_>, width: usize) -> usize {
-    if width == 0 {
-        return 1;
+fn map_color(c: RtColor) -> Option<CtColor> {
+    match c {
+        RtColor::Rgb(r, g, b) => Some(CtColor::Rgb { r, g, b }),
+        RtColor::DarkGray => Some(CtColor::DarkGrey),
+        RtColor::Reset => Some(CtColor::Reset),
+        _ => None,
     }
-    let mut rows = 1usize;
-    let mut col = 0usize;
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            let w = ch.width().unwrap_or(0);
-            if col + w > width && col > 0 {
-                rows += 1;
-                col = w;
-            } else {
-                col += w;
-            }
-        }
-    }
-    rows
 }
 
-/// Write lines permanently into the terminal's native scrollback above the inline viewport,
-/// chunked by terminal height so long responses never clip.
+/// Write styled lines directly to stdout as native UTF-8 + ANSI text, bypassing
+/// ratatui's cell-grid `insert_before` (which emits extra spaces after CJK wide chars).
+/// Afterwards re-anchor the inline viewport cleanly below the printed lines.
 fn flush_lines_to_scrollback(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     lines: Vec<Line<'static>>,
@@ -159,43 +152,36 @@ fn flush_lines_to_scrollback(
     if lines.is_empty() {
         return Ok(());
     }
-    let size = terminal.size().map_err(|e| format!("获取终端尺寸失败: {e}"))?;
-    let width = size.width.max(1) as usize;
-    let max_chunk_rows = size.height.saturating_sub(2).max(1) as usize;
+    let top_y = terminal.get_frame().area().y;
+    let mut out = stdout();
+    execute!(out, MoveTo(0, top_y), TermClear(ClearType::FromCursorDown))
+        .map_err(|e| format!("清理视口失败: {e}"))?;
 
-    let mut chunk: Vec<Line<'static>> = Vec::new();
-    let mut chunk_rows: usize = 0;
-
-    for line in lines {
-        // Add +1 safety margin when a line wraps across multiple rows so word-wrap never clips.
-        let base_rows = wrapped_rows(&line, width);
-        let single_rows = if base_rows > 1 { base_rows + 1 } else { 1 };
-        if chunk_rows > 0 && chunk_rows + single_rows > max_chunk_rows {
-            let to_render = std::mem::take(&mut chunk);
-            let h = chunk_rows.min(u16::MAX as usize) as u16;
-            terminal
-                .insert_before(h, |buf| {
-                    Paragraph::new(to_render)
-                        .wrap(Wrap { trim: false })
-                        .render(buf.area, buf);
-                })
-                .map_err(|e| format!("写入终端历史失败: {e}"))?;
-            chunk_rows = 0;
+    for line in &lines {
+        for span in &line.spans {
+            if let Some(fg) = span.style.fg.and_then(map_color) {
+                let _ = execute!(out, SetForegroundColor(fg));
+            }
+            if span.style.add_modifier.contains(Modifier::BOLD) {
+                let _ = execute!(out, SetAttribute(Attribute::Bold));
+            }
+            if span.style.add_modifier.contains(Modifier::ITALIC) {
+                let _ = execute!(out, SetAttribute(Attribute::Italic));
+            }
+            let _ = execute!(out, Print(&span.content), ResetColor);
         }
-        chunk.push(line);
-        chunk_rows += single_rows;
+        let _ = out.write_all(b"\r\n");
     }
+    let _ = out.flush();
 
-    if !chunk.is_empty() {
-        let h = chunk_rows.min(u16::MAX as usize) as u16;
-        terminal
-            .insert_before(h, |buf| {
-                Paragraph::new(chunk)
-                    .wrap(Wrap { trim: false })
-                    .render(buf.area, buf);
-            })
-            .map_err(|e| format!("写入终端历史失败: {e}"))?;
-    }
+    let height = crate::inline_viewport_height();
+    *terminal = Terminal::with_options(
+        CrosstermBackend::new(stdout()),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+    .map_err(|e| format!("重建内联视口失败: {e}"))?;
     Ok(())
 }
 
@@ -609,9 +595,9 @@ async fn handle_stream_message(
                     if let Some(a) = active {
                         if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
                             let saved = if content.is_empty() {
-                                "> ⏹ 已停止生成。".to_string()
+                                "> [已停止生成]".to_string()
                             } else {
-                                format!("{content}\n\n> ⏹ 已停止生成。")
+                                format!("{content}\n\n> [已停止生成]")
                             };
                             let _ = client
                                 .update_message(&cid, seq, &saved, json!({ "status": "interrupted" }))

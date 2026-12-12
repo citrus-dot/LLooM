@@ -46,6 +46,10 @@ struct Args {
     session: Option<String>,
 }
 
+pub fn inline_viewport_height() -> u16 {
+    let term_height = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+    term_height.saturating_sub(2).clamp(8, 14)
+}
 fn restore_terminal() {
     if KB_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
@@ -93,8 +97,7 @@ async fn main() {
     {
         KB_ENHANCED.store(true, Ordering::SeqCst);
     }
-    let term_height = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
-    let inline_height = term_height.saturating_sub(2).clamp(8, 14);
+    let inline_height = inline_viewport_height();
     let backend = CrosstermBackend::new(out);
     let mut terminal = match Terminal::with_options(
         backend,

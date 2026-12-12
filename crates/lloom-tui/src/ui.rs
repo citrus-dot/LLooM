@@ -206,9 +206,9 @@ pub fn format_entry_lines(
             }
             if meta.cache_hit {
                 if let Some(sim) = meta.cache_sim {
-                    badges.push(format!("⚡ semantic {sim:.2}"));
+                    badges.push(format!("semantic-cache {sim:.2}"));
                 } else {
-                    badges.push("⚡ cache".into());
+                    badges.push("cache".into());
                 }
             }
             match status {
@@ -220,7 +220,7 @@ pub fn format_entry_lines(
                 }
                 MessageStatus::Interrupted => {
                     lines.push(Line::from(Span::styled(
-                        "  ⏹ 已停止生成（部分内容已保存）",
+                        "  [stopped] 已停止生成（部分内容已保存）",
                         Style::default().fg(pal.warn),
                     )));
                 }
@@ -526,7 +526,7 @@ fn render_picker_inline(frame: &mut Frame, area: Rect, picker: &PickerModal, pal
         .split(inner);
 
     let filter_line = Line::from(vec![
-        Span::styled("🔍 ", Style::default().fg(pal.accent)),
+        Span::styled("Filter: ", Style::default().fg(pal.accent)),
         Span::styled(
             if picker.filter.is_empty() {
                 "输入关键词过滤…".to_string()
