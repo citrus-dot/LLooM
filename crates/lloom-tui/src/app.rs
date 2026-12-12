@@ -49,36 +49,40 @@ pub async fn run(
     health_interval.tick().await;
     let mut stream_rx: Option<mpsc::UnboundedReceiver<StreamMessage>> = None;
     let mut last_cursor_shape: Option<Option<VimCursorShape>> = None;
+    let mut needs_redraw = true;
 
     loop {
-        let desired_cursor = if state.composer.vim_enabled
-            && state.picker.is_none()
-            && state.wizard.is_none()
-        {
-            if state.cmd_bar.is_some() || state.search_bar.is_some() {
-                Some(VimCursorShape::Bar)
-            } else if state.focus == Focus::Transcript {
-                Some(VimCursorShape::Block)
+        if needs_redraw {
+            let desired_cursor = if state.composer.vim_enabled
+                && state.picker.is_none()
+                && state.wizard.is_none()
+            {
+                if state.cmd_bar.is_some() || state.search_bar.is_some() {
+                    Some(VimCursorShape::Bar)
+                } else if state.focus == Focus::Transcript {
+                    Some(VimCursorShape::Block)
+                } else {
+                    Some(state.composer.vim.cursor_shape())
+                }
             } else {
-                Some(state.composer.vim.cursor_shape())
-            }
-        } else {
-            None
-        };
-        if last_cursor_shape != Some(desired_cursor) {
-            let style = match desired_cursor {
-                Some(VimCursorShape::Block) => SetCursorStyle::SteadyBlock,
-                Some(VimCursorShape::Bar) => SetCursorStyle::SteadyBar,
-                Some(VimCursorShape::Underline) => SetCursorStyle::SteadyUnderScore,
-                None => SetCursorStyle::DefaultUserShape,
+                None
             };
-            let _ = execute!(stdout(), style);
-            last_cursor_shape = Some(desired_cursor);
-        }
+            if last_cursor_shape != Some(desired_cursor) {
+                let style = match desired_cursor {
+                    Some(VimCursorShape::Block) => SetCursorStyle::SteadyBlock,
+                    Some(VimCursorShape::Bar) => SetCursorStyle::SteadyBar,
+                    Some(VimCursorShape::Underline) => SetCursorStyle::SteadyUnderScore,
+                    None => SetCursorStyle::DefaultUserShape,
+                };
+                let _ = execute!(stdout(), style);
+                last_cursor_shape = Some(desired_cursor);
+            }
 
-        terminal
-            .draw(|f| ui::render(f, &mut state))
-            .map_err(|e| format!("终端渲染失败: {e}"))?;
+            terminal
+                .draw(|f| ui::render(f, &mut state))
+                .map_err(|e| format!("终端渲染失败: {e}"))?;
+            needs_redraw = false;
+        }
 
         if state.should_quit {
             if let Some(active) = state.active_stream.take() {
@@ -94,23 +98,41 @@ pub async fn run(
                         if let Some(rx) = handle_key(key, &mut state, &client).await {
                             stream_rx = Some(rx);
                         }
+                        needs_redraw = true;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         match mouse.kind {
                             MouseEventKind::ScrollUp => {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+                                if let Some(ref mut picker) = state.picker {
+                                    picker.move_up();
+                                } else {
+                                    state.scroll_from_bottom = state
+                                        .scroll_from_bottom
+                                        .saturating_add(3)
+                                        .min(state.last_transcript_max_scroll);
+                                }
+                                needs_redraw = true;
                             }
                             MouseEventKind::ScrollDown => {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+                                if let Some(ref mut picker) = state.picker {
+                                    picker.move_down();
+                                } else {
+                                    state.scroll_from_bottom =
+                                        state.scroll_from_bottom.saturating_sub(3);
+                                }
+                                needs_redraw = true;
                             }
+                            // Ignore high-frequency MouseMoved / drag events so Kitty/Wayland never stalls.
                             _ => {}
                         }
                     }
                     Some(Ok(Event::Paste(text))) => {
                         handle_paste(&text, &mut state);
+                        needs_redraw = true;
                     }
                     Some(Ok(Event::Resize(_, _))) => {
                         let _ = terminal.clear();
+                        needs_redraw = true;
                     }
                     Some(Err(_)) | None => break,
                     _ => {}
@@ -129,21 +151,25 @@ pub async fn run(
                             stream_rx = None;
                             refresh_status(&client, &mut state).await;
                         }
+                        needs_redraw = true;
                     }
                     None => {
                         stream_rx = None;
                         state.active_stream = None;
+                        needs_redraw = true;
                     }
                 }
             }
             _ = tick_interval.tick() => {
                 if state.is_streaming() {
                     state.tick = state.tick.wrapping_add(1);
+                    needs_redraw = true;
                 }
             }
             _ = health_interval.tick() => {
                 if !state.is_streaming() {
                     refresh_status(&client, &mut state).await;
+                    needs_redraw = true;
                 }
             }
         }

@@ -184,7 +184,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
         .or(state.active_search.as_deref())
         .map(str::to_ascii_lowercase);
 
-    let inner_width = area.width.saturating_sub(1).max(1) as usize;
+    let viewport_w = area.width.max(1);
     let mut total_visual_lines: usize = 0;
     let mut raw_to_visual_start: Vec<usize> = Vec::with_capacity(lines.len() + 1);
     let mut match_lines: Vec<usize> = Vec::new();
@@ -197,8 +197,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
                 highlight_search_in_line(line, needle, pal);
             }
         }
-        let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
-        total_visual_lines += w.div_ceil(inner_width).max(1);
+        total_visual_lines += exact_wrapped_line_count(line, viewport_w);
     }
     raw_to_visual_start.push(total_visual_lines);
 
@@ -215,8 +214,11 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
         })
         .collect();
 
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Use ratatui's own exact line_count so max_scroll can never underestimate wrapped height.
+    let exact_total = paragraph.line_count(viewport_w);
     let viewport_h = area.height.max(1) as usize;
-    let max_scroll = total_visual_lines.saturating_sub(viewport_h);
+    let max_scroll = exact_total.saturating_sub(viewport_h);
     state.last_transcript_height = area.height.max(1);
     state.last_transcript_max_scroll = max_scroll.min(u16::MAX as usize) as u16;
     state.scroll_from_bottom = state.scroll_from_bottom.min(state.last_transcript_max_scroll);
@@ -242,11 +244,20 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &mut AppState, pal: &
     }
 
     let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom as usize) as u16;
+    frame.render_widget(paragraph.scroll((scroll_y, 0)), area);
+}
 
-    let paragraph = Paragraph::new(lines)
+/// Exact visual line count for a single `Line` under `Paragraph::wrap(Wrap { trim: false })`.
+fn exact_wrapped_line_count(line: &Line<'static>, width: u16) -> usize {
+    let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+    let has_tab = line.spans.iter().any(|s| s.content.contains('\t'));
+    if !has_tab && w <= width as usize {
+        return 1;
+    }
+    Paragraph::new(line.clone())
         .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(paragraph, area);
+        .line_count(width)
+        .max(1)
 }
 
 fn highlight_search_in_line(line: &mut Line<'static>, needle_lower: &str, pal: &Palette) {
@@ -1093,4 +1104,60 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ResponseMeta;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn transcript_shows_bottom_of_long_wrapped_response_without_truncation() {
+        let mut state = AppState::new("http://127.0.0.1:7861".into(), None, true);
+        let mut body = String::new();
+        for i in 1..=10 {
+            body.push_str(&format!(
+                "{i}. 这是一段非常长的中英文混合说明文字用于验证 WordWrapper 换行后不会少算行数 RefCell Mutex Arc::clone(&mutex) borrow_mut()\n\n"
+            ));
+        }
+        body.push_str("```rust\nfn main() {\n    println!(\"END_MARKER_VISIBLE\");\n}\n```");
+        state.push_entry(TranscriptEntry::Assistant {
+            content: body,
+            reasoning: String::new(),
+            reasoning_expanded: None,
+            plan: None,
+            meta: ResponseMeta {
+                model: "qwen-local-7b".into(),
+                output_tokens: 123,
+                duration: 1.5,
+                ..Default::default()
+            },
+            status: MessageStatus::Done,
+        });
+
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut state)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..20)
+            .map(|y| {
+                (0..60)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("END_MARKER_VISIBLE"),
+            "bottom code line should be visible at scroll_from_bottom=0:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("qwen-local-7b"),
+            "bottom meta badge should be visible at scroll_from_bottom=0:\n{rendered}"
+        );
+        assert!(state.last_transcript_max_scroll > 0);
+    }
 }
