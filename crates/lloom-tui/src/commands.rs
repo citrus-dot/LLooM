@@ -654,20 +654,49 @@ async fn handle_status_command(state: &mut AppState, client: &ApiClient) {
     state.push_info("LLooM 运行状态", lines);
 }
 
+fn resolve_usage_since(arg: &str, now_secs: u64) -> (Option<String>, String) {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return (None, "全部".into());
+    }
+    if trimmed.eq_ignore_ascii_case("today") {
+        return (Some(now_secs.saturating_sub(86_400).to_string()), "today".into());
+    }
+    if let Some(days) = trimmed
+        .strip_suffix('d')
+        .or_else(|| trimmed.strip_suffix('D'))
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        return (
+            Some(now_secs.saturating_sub(days.saturating_mul(86_400)).to_string()),
+            trimmed.to_string(),
+        );
+    }
+    if let Some(hours) = trimmed
+        .strip_suffix('h')
+        .or_else(|| trimmed.strip_suffix('H'))
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        return (
+            Some(now_secs.saturating_sub(hours.saturating_mul(3_600)).to_string()),
+            trimmed.to_string(),
+        );
+    }
+    (Some(trimmed.to_string()), trimmed.to_string())
+}
+
 async fn handle_usage_command(arg: &str, state: &mut AppState, client: &ApiClient) {
-    let since = match arg {
-        "" | "all" => None,
-        "today" | "1d" => Some("1d"),
-        "7d" => Some("7d"),
-        "30d" => Some("30d"),
-        other => Some(other),
-    };
-    match client.usage(since).await {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (since, label) = resolve_usage_since(arg, now_secs);
+    match client.usage(since.as_deref()).await {
         Ok(u) => {
             state.total_spend = u.total_spend;
             let mut lines = vec![format!(
                 "范围: {} · 总花费: ${:.4}",
-                since.unwrap_or("全部"),
+                label,
                 u.total_spend
             )];
             if u.usage.is_empty() {
@@ -1180,5 +1209,28 @@ mod tests {
         assert_eq!(fuzzy.first().map(|c| c.name), Some("/budget"));
         let fuzzy_m = match_commands("/md");
         assert!(fuzzy_m.iter().any(|c| c.name == "/model"));
+    }
+
+    #[test]
+    fn resolve_usage_since_converts_relative_shorthands() {
+        let now = 1_765_545_600u64;
+        assert_eq!(resolve_usage_since("", now), (None, "全部".into()));
+        assert_eq!(resolve_usage_since("all", now), (None, "全部".into()));
+        assert_eq!(
+            resolve_usage_since("today", now),
+            (Some((now - 86_400).to_string()), "today".into())
+        );
+        assert_eq!(
+            resolve_usage_since("7d", now),
+            (Some((now - 7 * 86_400).to_string()), "7d".into())
+        );
+        assert_eq!(
+            resolve_usage_since("12h", now),
+            (Some((now - 12 * 3_600).to_string()), "12h".into())
+        );
+        assert_eq!(
+            resolve_usage_since("2026-12-01", now),
+            (Some("2026-12-01".into()), "2026-12-01".into())
+        );
     }
 }
