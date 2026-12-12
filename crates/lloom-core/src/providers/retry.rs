@@ -9,7 +9,8 @@ const INITIAL_BACKOFF_MS: u64 = 500;
 const JITTER_DIVISOR: u64 = 4;
 
 fn retryable(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429) || status.is_server_error()
+    let code = status.as_u16();
+    matches!(code, 408 | 409 | 429) || (status.is_server_error() && code != 501)
 }
 
 pub(crate) async fn send(mut request: RequestBuilder) -> Result<Response, reqwest::Error> {
@@ -25,8 +26,7 @@ pub(crate) async fn send(mut request: RequestBuilder) -> Result<Response, reqwes
                     .get(RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|secs| *secs <= MAX_RETRY_AFTER_SECS)
-                    .map(Duration::from_secs);
+                    .map(|secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
                 drop(response);
                 tokio::time::sleep(after.unwrap_or_else(|| backoff(attempt))).await;
             }

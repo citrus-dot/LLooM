@@ -305,69 +305,80 @@ export async function orchestrateStream(
     return parseSse(text, onEvent)
   }
   const reader = res.body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = new TextDecoder("utf-8", { fatal: false })
   const events: SseEvent[] = []
+  const feed = createSseFeed((ev) => {
+    events.push(ev)
+    onEvent?.(ev)
+  })
   let buf = ""
-  let cur: SseEvent | null = null
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    let idx: number
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).replace(/\r$/, "")
-      buf = buf.slice(idx + 1)
-      if (line.startsWith("event:")) {
-        if (cur) {
-          events.push(cur)
-          onEvent?.(cur)
-        }
-        cur = { event: line.slice(7).trim(), data: null }
-      } else if (line.startsWith("data: ")) {
-        try {
-          const v = JSON.parse(line.slice(6))
-          if (cur && cur.data === null) cur.data = v
-          else {
-            const ev = { event: "data", data: v }
-            events.push(ev)
-            onEvent?.(ev)
-          }
-        } catch {}
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let idx: number
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, "")
+        buf = buf.slice(idx + 1)
+        feed.line(line)
       }
     }
-  }
-  if (cur) {
-    events.push(cur)
-    onEvent?.(cur)
+    buf += decoder.decode()
+    if (buf) feed.line(buf.replace(/\r$/, ""))
+    feed.flush()
+  } finally {
+    reader.releaseLock()
   }
   return events
 }
 
-function parseSse(text: string, onEvent?: (ev: SseEvent) => void): SseEvent[] {
-  const events: SseEvent[] = []
-  let cur: SseEvent | null = null
-  for (const line of text.split("\n")) {
-    if (line.startsWith("event:")) {
-      if (cur) {
-        events.push(cur)
-        onEvent?.(cur)
-      }
-      cur = { event: line.slice(7).trim(), data: null }
-    } else if (line.startsWith("data: ")) {
-      try {
-        const v = JSON.parse(line.slice(6))
-        if (cur && cur.data === null) cur.data = v
-        else {
-          const ev = { event: "data", data: v }
-          events.push(ev)
-          onEvent?.(ev)
-        }
-      } catch {}
+function createSseFeed(emit: (ev: SseEvent) => void) {
+  let eventName = ""
+  let dataLines: string[] = []
+  const flush = () => {
+    if (dataLines.length === 0) {
+      eventName = ""
+      return
+    }
+    const raw = dataLines.join("\n")
+    const name = eventName || "message"
+    eventName = ""
+    dataLines = []
+    if (raw === "[DONE]") return
+    try {
+      emit({ event: name, data: JSON.parse(raw) })
+    } catch {
+      // Ignore malformed JSON frames without crashing the stream.
     }
   }
-  if (cur) {
-    events.push(cur)
-    onEvent?.(cur)
+  return {
+    line(rawLine: string) {
+      if (rawLine === "") {
+        flush()
+        return
+      }
+      if (rawLine.startsWith(":")) return
+      if (rawLine.startsWith("event:")) {
+        eventName = rawLine.slice(6).trim()
+      } else if (rawLine.startsWith("data:")) {
+        const v = rawLine.slice(5)
+        dataLines.push(v.startsWith(" ") ? v.slice(1) : v)
+      }
+    },
+    flush,
   }
+}
+
+function parseSse(text: string, onEvent?: (ev: SseEvent) => void): SseEvent[] {
+  const events: SseEvent[] = []
+  const feed = createSseFeed((ev) => {
+    events.push(ev)
+    onEvent?.(ev)
+  })
+  for (const line of text.split("\n")) {
+    feed.line(line.replace(/\r$/, ""))
+  }
+  feed.flush()
   return events
 }

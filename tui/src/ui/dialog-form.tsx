@@ -22,7 +22,9 @@ export function DialogForm(props: {
 }) {
   const dialog = useDialog()
   const [index, setIndex] = createSignal(0)
-  const [values, setValues] = createSignal<Record<string, string>>({})
+  const [values, setValues] = createSignal<Record<string, string>>(
+    Object.fromEntries(props.fields.map((f) => [f.key, f.default ?? ""])),
+  )
   let refs: (TextareaRenderable | undefined)[] = []
 
   const setValue = (k: string, v: string) => setValues((prev) => ({ ...prev, [k]: v }))
@@ -35,7 +37,11 @@ export function DialogForm(props: {
   })
 
   const submit = () => {
-    const vals = values()
+    const current = values()
+    const vals: Record<string, string> = {}
+    for (const f of props.fields) {
+      vals[f.key] = current[f.key] ?? f.default ?? ""
+    }
     const missing = props.fields.find((f) => f.required && !(vals[f.key] ?? "").trim())
     if (missing) {
       setIndex(props.fields.indexOf(missing))

@@ -593,22 +593,26 @@ export async function streamOrchestrate(
     return;
   }
   const reader = res.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decoder = new TextDecoder('utf-8', { fatal: false });
   let buf = '';
   const parser = createSseParser(onEvent);
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      let line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      line = line.replace(/\r$/, '');
-      parser.line(line);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        let line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        line = line.replace(/\r$/, '');
+        parser.line(line);
+      }
     }
+    buf += decoder.decode();
+    if (buf) parser.line(buf.replace(/\r$/, ''));
+    parser.flush();
+  } finally {
+    reader.releaseLock();
   }
-  buf += decoder.decode();
-  if (buf) parser.line(buf.replace(/\r$/, ''));
-  parser.flush();
 }

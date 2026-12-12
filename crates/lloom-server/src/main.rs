@@ -76,7 +76,13 @@ fn main() {
         rt.block_on(async move {
             lloom_core::logging::info("core", "starting Ollama...");
             match lloom_core::processes::start_ollama().await {
-                Ok(child) => state_for_spawn.children.lock().unwrap().ollama = child,
+                Ok(child) => {
+                    state_for_spawn
+                        .children
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .ollama = child
+                }
                 Err(e) => lloom_core::logging::warn("core", &format!("Ollama start failed: {e}")),
             }
 
@@ -128,9 +134,9 @@ fn main() {
             // they die with the process.
             let _jobs = server::spawn_background_jobs(state_for_spawn.db.clone());
 
-            // Graceful shutdown: on SIGINT (Ctrl+C) or SIGTERM (kill/stop-lloom.command),
-            // clean up all child processes so no stale AI service / Ollama holds the ports.
-            let s = state_for_spawn.clone();
+            // Graceful shutdown: on SIGINT, SIGTERM, or `/api/shutdown`, stop accepting
+            // new connections, drain active requests, then clean up owned child processes.
+            let api_shutdown = server::shutdown_notify();
             let shutdown_signal = async move {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
@@ -139,9 +145,10 @@ fn main() {
                     _ = sigterm() => {
                         lloom_core::logging::info("core", "SIGTERM received, shutting down...");
                     }
+                    _ = api_shutdown.notified() => {
+                        lloom_core::logging::info("core", "API shutdown received, draining...");
+                    }
                 }
-                server::shutdown_all(&s);
-                lloom_core::logging::info("core", "all services stopped.");
             };
 
             axum::serve(
@@ -151,7 +158,10 @@ fn main() {
             .with_graceful_shutdown(shutdown_signal)
             .await
             .ok();
-            // Ensure the whole process exits even if background tasks linger.
+
+            server::shutdown_all(&state_for_spawn);
+            lloom_core::logging::info("core", "all services stopped.");
+            // Ensure the whole process exits after graceful drain + child cleanup.
             std::process::exit(0);
         });
     });

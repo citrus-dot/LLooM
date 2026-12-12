@@ -69,15 +69,21 @@ fn payload(
     body
 }
 
-fn request(spec: &ModelSpec) -> Result<reqwest::RequestBuilder> {
-    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
-    let client = CLIENT
+fn request(spec: &ModelSpec, stream: bool) -> Result<reqwest::RequestBuilder> {
+    static REGULAR: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    static STREAMING: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    let slot = if stream { &STREAMING } else { &REGULAR };
+    let client = slot
         .get_or_init(|| {
-            reqwest::Client::builder()
+            let builder = reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(120))
-                .build()
-                .map_err(|e| e.to_string())
+                .redirect(reqwest::redirect::Policy::none());
+            let builder = if stream {
+                builder.read_timeout(std::time::Duration::from_secs(120))
+            } else {
+                builder.timeout(std::time::Duration::from_secs(120))
+            };
+            builder.build().map_err(|e| e.to_string())
         })
         .as_ref()
         .map_err(|e| AppError::AiService(format!("Anthropic client init failed: {e}")))?;
@@ -94,7 +100,7 @@ pub async fn chat(
     max_tokens: i64,
     temperature: f64,
 ) -> Result<ChatResult> {
-    let response = super::retry::send(request(spec)?.json(&payload(
+    let response = super::retry::send(request(spec, false)?.json(&payload(
         spec,
         messages,
         max_tokens,
@@ -146,7 +152,7 @@ pub async fn stream(
     max_tokens: i64,
     temperature: f64,
 ) -> Result<ProviderStream> {
-    let response = super::retry::send(request(spec)?.json(&payload(
+    let response = super::retry::send(request(spec, true)?.json(&payload(
         spec,
         messages,
         max_tokens,
@@ -167,7 +173,14 @@ pub async fn stream(
         let mut source = response.bytes_stream();
         let mut decoder = LineDecoder::default();
         let mut usage_snapshot = UsageDetail::default();
-        while let Some(chunk) = source.next().await {
+        loop {
+            let next_chunk = tokio::select! {
+                _ = tx.closed() => return,
+                chunk = source.next() => chunk,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let chunk = match chunk {
                 Ok(v) => v,
                 Err(e) => {
@@ -215,9 +228,36 @@ async fn emit_line(
     let Some(data) = line.strip_prefix("data:").map(str::trim) else {
         return true;
     };
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
-        return true;
+    let value = match serde_json::from_str::<Value>(data) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::logging::warn(
+                "provider",
+                &format!("anthropic stream malformed JSON frame ignored: {e}"),
+            );
+            return true;
+        }
     };
+    if value.get("type").and_then(Value::as_str) == Some("error") {
+        let err_type = value
+            .pointer("/error/type")
+            .and_then(Value::as_str)
+            .unwrap_or("api_error");
+        let msg = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Anthropic stream error");
+        let status = match err_type {
+            "rate_limit_error" => 429,
+            "invalid_request_error" => 400,
+            "authentication_error" => 401,
+            "permission_error" => 403,
+            "overloaded_error" => 529,
+            _ => 502,
+        };
+        let _ = tx.send(Err(http_error(status, msg))).await;
+        return false;
+    }
     for event in parse_event(&value, usage) {
         if tx.send(Ok(event)).await.is_err() {
             return false;

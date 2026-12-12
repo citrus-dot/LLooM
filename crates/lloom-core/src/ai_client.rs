@@ -255,6 +255,8 @@ pub async fn chat_stream(
                             (!conversation_id.is_empty()).then_some(conversation_id.as_str()),
                         ) {
                             crate::logging::error("cache", &format!("保存精确缓存失败: {e}"));
+                        } else {
+                            let _ = store.sweep(cache_max_entries());
                         }
                     }
                     if let Some((store, vector)) = &semantic {
@@ -262,6 +264,8 @@ pub async fn chat_stream(
                             store.store(&name, &system_hash, temperature, &query, &content, vector)
                         {
                             crate::logging::error("cache", &format!("保存语义缓存失败: {e}"));
+                        } else {
+                            let _ = store.sweep(cache_max_entries());
                         }
                     }
                 }
@@ -828,29 +832,17 @@ pub async fn orchestrate_native(
         })));
     }
 
-    let general =
-        assigned("general").ok_or_else(|| AppError::AiService("无可用执行模型".into()))?;
-    let aggregate =
-        assigned("aggregate").ok_or_else(|| AppError::AiService("无可用汇总模型".into()))?;
-    if tx
-        .send(event(
-            "decompose",
-            json!({
-                "sub_tasks": planned_tasks.iter().map(|t| json!({
-                    "id":t.id,"description":t.description,"task_type":t.task_type,
-                    "depends_on":t.depends_on,"estimated_output_tokens":t.estimated_output_tokens,
-                    "selected_model":general.name,"cost":0.0
-                })).collect::<Vec<_>>(), "total_cost":0.0
-            }),
-        ))
-        .await
-        .is_err()
-    {
-        return Err(AppError::Internal("orchestration receiver closed".into()));
-    }
-
-    let tasks: HashMap<usize, &crate::orchestrator::SubTask> =
-        planned_tasks.iter().map(|t| (t.id, t)).collect();
+    let general = assigned("general")
+        .ok_or_else(|| AppError::AiService("无可用执行模型".into()))?
+        .clone();
+    let aggregate = assigned("aggregate")
+        .ok_or_else(|| AppError::AiService("无可用汇总模型".into()))?
+        .clone();
+    let db_owned = db.clone();
+    let query_owned = query.to_string();
+    let models_owned = models.to_vec();
+    let planned_owned = planned_tasks.to_vec();
+    let waves_owned = waves.to_vec();
     let routable_models: Vec<crate::models::Model> = db
         .list_models(true)
         .unwrap_or_default()
@@ -860,126 +852,222 @@ pub async fn orchestrate_native(
                 || !crate::config::api_key_for(m.api_key_env()).is_empty()
         })
         .collect();
-    let mut completed: HashMap<usize, String> = HashMap::new();
-    let mut used = HashSet::new();
-    let mut total_in = 0i64;
-    let mut total_out = 0i64;
-    let mut total_duration = 0.0;
-    for wave in waves {
-        for id in wave {
-            if let Some(task) = tasks.get(id) {
-                if tx
-                    .send(event(
-                        "task_start",
-                        json!({"id":task.id,"description":task.description,"model":general.name}),
-                    ))
+
+    // 将波次执行与聚合整体放入异步任务，立即返回 rx 流：
+    // 1. 客户端实时接收 decompose / task_start / task_done / token 进度事件
+    // 2. 彻底消除多子任务写满 mpsc(64) 导致的前置死锁
+    tokio::spawn(async move {
+        use futures::StreamExt;
+
+        let mut planned_routes: HashMap<usize, Vec<String>> = HashMap::new();
+        for t in &planned_owned {
+            let candidates = crate::router::plan_decision(&db_owned, &t.task_type, &routable_models)
+                .ok()
+                .map(|p| {
+                    std::iter::once(p.primary)
+                        .chain(p.fallback_chain)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec![general.name.clone()]);
+            planned_routes.insert(t.id, candidates);
+        }
+
+        if tx
+            .send(event(
+                "decompose",
+                json!({
+                    "sub_tasks": planned_owned.iter().map(|t| {
+                        let selected = planned_routes
+                            .get(&t.id)
+                            .and_then(|c| c.first())
+                            .map(String::as_str)
+                            .unwrap_or(general.name.as_str());
+                        json!({
+                            "id":t.id,"description":t.description,"task_type":t.task_type,
+                            "depends_on":t.depends_on,"estimated_output_tokens":t.estimated_output_tokens,
+                            "selected_model":selected,"cost":0.0
+                        })
+                    }).collect::<Vec<_>>(),
+                    "total_cost":0.0
+                }),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let tasks: HashMap<usize, &crate::orchestrator::SubTask> =
+            planned_owned.iter().map(|t| (t.id, t)).collect();
+        let mut completed: HashMap<usize, String> = HashMap::new();
+        let mut used = HashSet::new();
+        let mut total_in = 0i64;
+        let mut total_out = 0i64;
+        let mut total_duration = 0.0;
+
+        for wave in &waves_owned {
+            for id in wave {
+                if let Some(task) = tasks.get(id) {
+                    let selected = planned_routes
+                        .get(&task.id)
+                        .and_then(|c| c.first())
+                        .map(String::as_str)
+                        .unwrap_or(general.name.as_str());
+                    if tx
+                        .send(event(
+                            "task_start",
+                            json!({"id":task.id,"description":task.description,"model":selected}),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            for id in wave {
+                let Some(task) = tasks.get(id) else { continue };
+                let dependency_context = task
+                    .depends_on
+                    .iter()
+                    .filter_map(|dep| {
+                        completed
+                            .get(dep)
+                            .map(|value| format!("[子任务{dep}] {value}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let user = if dependency_context.is_empty() {
+                    task.description.clone()
+                } else {
+                    format!(
+                        "前置任务结果：\n{dependency_context}\n\n当前任务：{}",
+                        task.description
+                    )
+                };
+                let candidates = planned_routes
+                    .get(&task.id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![general.name.clone()]);
+                let started = Instant::now();
+                let mut outcome = None;
+                let mut error = None;
+                let mut used_spec = &general;
+                for name in &candidates {
+                    let Some(spec) = models_owned.iter().find(|m| &m.name == name) else {
+                        continue;
+                    };
+                    match chat(
+                        spec,
+                        &[
+                            json!({"role":"system","content":"你是一个专业的AI助手。请认真完成以下任务。"}),
+                            json!({"role":"user","content":user}),
+                        ],
+                        task.estimated_output_tokens as i64,
+                        0.3,
+                        None,
+                    )
                     .await
-                    .is_err()
-                {
-                    return Err(AppError::Internal("orchestration receiver closed".into()));
+                    {
+                        Ok(result) => {
+                            crate::health::record_outcome(&db_owned, &spec.name, true);
+                            used_spec = spec;
+                            outcome = Some(result);
+                            break;
+                        }
+                        Err(e) => {
+                            if !matches!(
+                                e,
+                                AppError::Provider(crate::error::ProviderError::InvalidRequest(_))
+                            ) {
+                                crate::health::record_outcome(&db_owned, &spec.name, false);
+                            }
+                            error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                let duration = started.elapsed().as_secs_f64();
+                total_duration += duration;
+                if let Some(result) = outcome {
+                    total_in += result.usage.prompt_tokens;
+                    total_out += result.usage.completion_tokens;
+                    used.insert(used_spec.name.clone());
+                    completed.insert(task.id, result.content);
+                    if tx
+                        .send(event(
+                            "task_done",
+                            json!({
+                                "id":task.id,"model":used_spec.name,"task_type":task.task_type,"duration":duration,
+                                "cost":0.0,"input_tokens":result.usage.prompt_tokens,"output_tokens":result.usage.completion_tokens,
+                                "saved_cost":0.0,"cache_hit":result.cache_hit
+                            }),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else {
+                    let detail = error.unwrap_or_else(|| "所有候选模型均失败".into());
+                    completed.insert(task.id, format!("执行失败: {detail}"));
+                    if tx
+                        .send(event(
+                            "task_done",
+                            json!({"id":task.id,"model":used_spec.name,"task_type":task.task_type,"duration":duration,"error":detail}),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         }
-        // Calls are kept deterministic here; provider concurrency is added once
-        // native rate-limit coordination moves into this module.
-        for id in wave {
-            let Some(task) = tasks.get(id) else { continue };
-            let dependency_context = task
-                .depends_on
-                .iter()
-                .filter_map(|dep| {
-                    completed
-                        .get(dep)
-                        .map(|value| format!("[子任务{dep}] {value}"))
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let user = if dependency_context.is_empty() {
-                task.description.clone()
-            } else {
+
+        let summary = planned_owned
+            .iter()
+            .map(|t| {
                 format!(
-                    "前置任务结果：\n{dependency_context}\n\n当前任务：{}",
-                    task.description
+                    "## 子任务 {}: {}\n\n{}",
+                    t.id,
+                    t.description,
+                    completed
+                        .get(&t.id)
+                        .map(String::as_str)
+                        .unwrap_or("执行失败")
                 )
-            };
-            let route = crate::router::plan_decision(db, &task.task_type, &routable_models).ok();
-            let candidates = route
-                .as_ref()
-                .map(|p| {
-                    std::iter::once(p.primary.as_str())
-                        .chain(p.fallback_chain.iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| vec![general.name.as_str()]);
-            let started = Instant::now();
-            let mut outcome = None;
-            let mut error = None;
-            let mut used_spec = general;
-            for name in candidates {
-                let Some(spec) = models.iter().find(|m| m.name == name) else {
-                    continue;
-                };
-                match chat(spec, &[json!({"role":"system","content":"你是一个专业的AI助手。请认真完成以下任务。"}), json!({"role":"user","content":user})], task.estimated_output_tokens as i64, 0.3, None).await {
-                    Ok(result) => { used_spec = spec; outcome = Some(result); break; }
-                    Err(e) => error.get_or_insert_with(|| e.to_string()),
-                };
-            }
-            let duration = started.elapsed().as_secs_f64();
-            total_duration += duration;
-            if let Some(result) = outcome {
-                total_in += result.usage.prompt_tokens;
-                total_out += result.usage.completion_tokens;
-                used.insert(used_spec.name.clone());
-                completed.insert(task.id, result.content);
-                if tx.send(event("task_done", json!({
-                    "id":task.id,"model":used_spec.name,"task_type":task.task_type,"duration":duration,
-                    "cost":0.0,"input_tokens":result.usage.prompt_tokens,"output_tokens":result.usage.completion_tokens,
-                    "saved_cost":0.0,"cache_hit":result.cache_hit
-                }))).await.is_err(){return Err(AppError::Internal("orchestration receiver closed".into()));}
-            } else {
-                let detail = error.unwrap_or_else(|| "所有候选模型均失败".into());
-                completed.insert(task.id, format!("执行失败: {detail}"));
-                if tx.send(event("task_done", json!({"id":task.id,"model":general.name,"task_type":task.task_type,"duration":duration,"error":detail}))).await.is_err(){return Err(AppError::Internal("orchestration receiver closed".into()));}
-            }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if tx
+            .send(event(
+                "task_start",
+                json!({"id":0,"description":"汇总最终回答","model":aggregate.name}),
+            ))
+            .await
+            .is_err()
+        {
+            return;
         }
-    }
-    let summary = planned_tasks
-        .iter()
-        .map(|t| {
-            format!(
-                "## 子任务 {}: {}\n\n{}",
-                t.id,
-                t.description,
-                completed
-                    .get(&t.id)
-                    .map(String::as_str)
-                    .unwrap_or("执行失败")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if tx
-        .send(event(
-            "task_start",
-            json!({"id":0,"description":"汇总最终回答","model":aggregate.name}),
-        ))
-        .await
-        .is_err()
-    {
-        return Err(AppError::Internal("orchestration receiver closed".into()));
-    }
-    let aggregation_messages = vec![
-        json!({"role":"system","content":"将子任务结果汇总成连贯、完整的最终回答；如实保留失败信息，不得编造。"}),
-        json!({"role":"user","content":format!("原始任务：{query}\n\n子任务执行结果：\n{summary}")}),
-    ];
-    let mut aggregate_stream =
-        chat_stream(aggregate, &aggregation_messages, 4096, 0.3, None).await?;
-    let aggregate_name = aggregate.name.clone();
-    tokio::spawn(async move {
-        use futures::StreamExt;
+        let aggregation_messages = vec![
+            json!({"role":"system","content":"将子任务结果汇总成连贯、完整的最终回答；如实保留失败信息，不得编造。"}),
+            json!({"role":"user","content":format!("原始任务：{query_owned}\n\n子任务执行结果：\n{summary}")}),
+        ];
+        let mut aggregate_stream = match chat_stream(&aggregate, &aggregation_messages, 4096, 0.3, None).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx
+                    .send(event("error", json!({"message": format!("汇总阶段失败: {e}")})))
+                    .await;
+                return;
+            }
+        };
+        let aggregate_name = aggregate.name.clone();
+        let agg_started = Instant::now();
         let mut final_text = String::new();
         let mut reasoning = String::new();
         let mut agg_usage = crate::pricing::UsageDetail::default();
+        let mut agg_failed: Option<String> = None;
         while let Some(item) = aggregate_stream.next().await {
             match item {
                 Ok(crate::providers::StreamEvent::CacheHit) => {}
@@ -999,17 +1087,44 @@ pub async fn orchestrate_native(
                 Ok(crate::providers::StreamEvent::Reasoning(delta)) => reasoning.push_str(&delta),
                 Ok(crate::providers::StreamEvent::Usage(v)) => agg_usage = v,
                 Ok(crate::providers::StreamEvent::Done) => break,
-                Err(_) => {
-                    final_text = summary.clone();
+                Err(e) => {
+                    agg_failed = Some(e.to_string());
                     break;
                 }
             }
         }
+        if let Some(err_msg) = agg_failed {
+            if final_text.is_empty() {
+                let _ = tx
+                    .send(event("error", json!({"message": format!("汇总流式失败: {err_msg}")})))
+                    .await;
+                return;
+            }
+            let _ = tx
+                .send(event("error", json!({"message": format!("汇总中途中断: {err_msg}")})))
+                .await;
+        }
+        let agg_duration = agg_started.elapsed().as_secs_f64();
+        total_duration += agg_duration;
         total_in += agg_usage.prompt_tokens;
         total_out += agg_usage.completion_tokens;
         used.insert(aggregate_name.clone());
-        if tx.send(event("task_done",json!({"id":0,"model":aggregate_name,"task_type":"aggregate","duration":0.0,"cost":0.0,"input_tokens":agg_usage.prompt_tokens,"output_tokens":agg_usage.completion_tokens,"cache_hit":false}))).await.is_err(){return;}
-        if tx.send(event("result",json!({"response":final_text,"model":aggregate_name,"cost":0.0,"input_tokens":total_in,"output_tokens":total_out,"saved_cost":0.0,"total_duration":total_duration,"models_used":used.into_iter().collect::<Vec<_>>(),"cache_hit":false,"reasoning":if reasoning.is_empty(){None}else{Some(reasoning)}}))).await.is_err() {}
+        if tx
+            .send(event(
+                "task_done",
+                json!({"id":0,"model":aggregate_name,"task_type":"aggregate","duration":agg_duration,"cost":0.0,"input_tokens":agg_usage.prompt_tokens,"output_tokens":agg_usage.completion_tokens,"cache_hit":false}),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = tx
+            .send(event(
+                "result",
+                json!({"response":final_text,"model":aggregate_name,"cost":0.0,"input_tokens":total_in,"output_tokens":total_out,"saved_cost":0.0,"total_duration":total_duration,"models_used":used.into_iter().collect::<Vec<_>>(),"cache_hit":false,"reasoning":if reasoning.is_empty(){None}else{Some(reasoning)}}),
+            ))
+            .await;
     });
     Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|e| (e, rx))

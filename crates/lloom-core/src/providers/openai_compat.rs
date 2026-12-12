@@ -26,8 +26,9 @@ fn client(stream: bool) -> Result<&'static reqwest::Client> {
     static STREAMING: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
     let slot = if stream { &STREAMING } else { &REGULAR };
     slot.get_or_init(|| {
-        let builder =
-            reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+        let builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none());
         let builder = if stream {
             builder.read_timeout(std::time::Duration::from_secs(120))
         } else {
@@ -120,7 +121,14 @@ pub async fn stream(
             field_missing: true,
             ..Default::default()
         };
-        while let Some(chunk) = bytes.next().await {
+        loop {
+            let next_chunk = tokio::select! {
+                _ = tx.closed() => return,
+                chunk = bytes.next() => chunk,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(error) => {
@@ -172,11 +180,33 @@ async fn emit_line(
         let _ = tx.send(Ok(StreamEvent::Done)).await;
         return false;
     }
-    if let Ok(value) = serde_json::from_str::<Value>(data) {
-        for event in parse_stream_chunk(&value, usage) {
-            if tx.send(Ok(event)).await.is_err() {
+    match serde_json::from_str::<Value>(data) {
+        Ok(value) => {
+            if let Some(err_obj) = value.get("error").filter(|v| !v.is_null()) {
+                let msg = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| err_obj.to_string());
+                let code = err_obj
+                    .get("code")
+                    .and_then(Value::as_u64)
+                    .map(|c| c as u16)
+                    .unwrap_or(502);
+                let _ = tx.send(Err(classify_status(code, &msg))).await;
                 return false;
             }
+            for event in parse_stream_chunk(&value, usage) {
+                if tx.send(Ok(event)).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        Err(e) => {
+            crate::logging::warn(
+                "provider",
+                &format!("openai_compat stream malformed JSON frame ignored: {e}"),
+            );
         }
     }
     true

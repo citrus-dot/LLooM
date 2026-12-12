@@ -25,8 +25,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 全局优雅关停信号（由 `/api/shutdown` 或信号处理器触发）。
+pub fn shutdown_notify() -> Arc<tokio::sync::Notify> {
+    static NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+    Arc::clone(NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new())))
+}
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -735,7 +740,7 @@ pub(crate) async fn chat_with_failover(
     try_names.extend(fallback_chain.iter().cloned());
     try_names.dedup();
 
-    let mut first_err: Option<String> = None;
+    let mut first_err: Option<AppError> = None;
     let mut idx = 0usize;
     while idx < try_names.len() {
         let name = &try_names[idx];
@@ -760,17 +765,21 @@ pub(crate) async fn chat_with_failover(
                 return Ok((res, name.clone()));
             }
             Err(e) => {
-                crate::health::record_outcome(db, name, false);
+                // 客户端参数错误（HTTP 400）不应拉低全局模型健康状态
+                if !matches!(
+                    e,
+                    AppError::Provider(crate::error::ProviderError::InvalidRequest(_))
+                ) {
+                    crate::health::record_outcome(db, name, false);
+                }
                 if first_err.is_none() {
-                    first_err = Some(e.to_string());
+                    first_err = Some(e);
                 }
                 idx += 1;
             }
         }
     }
-    Err(AppError::AiService(
-        first_err.unwrap_or_else(|| "所有候选模型均调用失败".into()),
-    ))
+    Err(first_err.unwrap_or_else(|| AppError::AiService("所有候选模型均调用失败".into())))
 }
 
 /// 消息形状边界校验（chat 主路径与 OpenAI 代理共用）。
@@ -813,26 +822,13 @@ async fn chat_stream(State(state): State<AppState>, Json(req): Json<ChatBody>) -
     if let Err(msg) = validate_messages(&req.messages) {
         return sse_error(&msg);
     }
-    let user_text = security::extract_user_text(&req.messages);
     let (block_pii, block_jailbreak) = security::policy(&state.db);
-    let sec = security::check(&user_text, block_pii, block_jailbreak);
+    let (sec, processed_messages) =
+        security::check_messages(&req.messages, block_pii, block_jailbreak);
     if sec.blocked {
         return blocked_response(&sec);
     }
-
-    let processed_messages: Vec<Value> = if sec.processed_text != user_text {
-        let mut msgs = req.messages.clone();
-        if let Some(last_user) = msgs
-            .iter_mut()
-            .rev()
-            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        {
-            last_user["content"] = Value::String(sec.processed_text.clone());
-        }
-        msgs
-    } else {
-        req.messages.clone()
-    };
+    let user_text = sec.processed_text.clone();
 
     // Routing: regex tier + domain enhancement + plan() scoring (P0.d)
     let models = match state.db.list_models(true) {
@@ -944,7 +940,12 @@ async fn chat_stream(State(state): State<AppState>, Json(req): Json<ChatBody>) -
                 break;
             }
             Err(e) => {
-                crate::health::record_outcome(&state.db, &name, false);
+                if !matches!(
+                    e,
+                    AppError::Provider(crate::error::ProviderError::InvalidRequest(_))
+                ) {
+                    crate::health::record_outcome(&state.db, &name, false);
+                }
                 if first_error.is_none() {
                     first_error = Some(e.to_string());
                 }
@@ -1105,6 +1106,7 @@ async fn orchestrate_stream(
     if sec.blocked {
         return blocked_response(&sec);
     }
+    let safe_query = sec.processed_text;
 
     let models = match state.db.list_models(true) {
         Ok(m) => m,
@@ -1128,7 +1130,7 @@ async fn orchestrate_stream(
     // conversation store. Client-sent `history` is the legacy fallback (CLI/TUI).
     let (history, conversation_id, summary, summary_upto) = match &req.conversation_id {
         Some(cid) => {
-            let h = match conversations::load_history_for_orchestrate(&state.db, cid, &req.query) {
+            let h = match conversations::load_history_for_orchestrate(&state.db, cid, &safe_query) {
                 Ok(h) => h,
                 Err(e) => return err_response(e),
             };
@@ -1178,14 +1180,14 @@ async fn orchestrate_stream(
     // provider adapters.
     const LIGHT_SYSTEM: &str = "你是一个专业的AI助手。请认真完成以下任务。请结合对话上下文回答。";
     let mut rust_context = crate::context::build_context(
-        &req.query,
+        &safe_query,
         &history,
         summary.as_deref().unwrap_or(""),
         summary_upto.max(0) as usize,
         LIGHT_SYSTEM,
         crate::context::context_budget(),
     );
-    let rust_is_complex = crate::orchestrator::is_complex(&req.query);
+    let rust_is_complex = crate::orchestrator::is_complex(&safe_query);
 
     // Rolling-summary policy and persistence live in Rust; the assigned model
     // call goes through the native provider adapters.
@@ -1204,7 +1206,7 @@ async fn orchestrate_stream(
                 {
                     if !new_summary.is_empty() {
                         rust_context = crate::context::build_context(
-                            &req.query,
+                            &safe_query,
                             &history,
                             &new_summary,
                             end,
@@ -1235,17 +1237,17 @@ async fn orchestrate_stream(
             .and_then(Value::as_str)
             .and_then(|name| specs.iter().find(|spec| spec.name == name))
         {
-            planned_tasks = ai_client::decompose(decompose_model, &req.query)
+            planned_tasks = ai_client::decompose(decompose_model, &safe_query)
                 .await
                 .unwrap_or_default();
         }
         if planned_tasks.is_empty() {
-            planned_tasks = crate::orchestrator::fallback_decompose(&req.query);
+            planned_tasks = crate::orchestrator::fallback_decompose(&safe_query);
         }
         if planned_tasks.is_empty() {
             planned_tasks.push(crate::orchestrator::SubTask {
                 id: 1,
-                description: req.query.clone(),
+                description: safe_query.clone(),
                 task_type: "complex_reasoning".into(),
                 depends_on: Vec::new(),
                 estimated_output_tokens: 500,
@@ -1256,7 +1258,7 @@ async fn orchestrate_stream(
 
     let events = match ai_client::orchestrate_native(
         &state.db,
-        &req.query,
+        &safe_query,
         &history,
         &specs,
         conversation_id.as_deref().unwrap_or(""),
@@ -1287,7 +1289,7 @@ async fn orchestrate_stream(
         )
     });
     // P1.d：编排主 query 副本，供闭包内按 shadow_ratio 后台采样双跑（不改返回）。
-    let shadow_query = req.query.clone();
+    let shadow_query = safe_query;
     // 流式闭包内需要 DB 句柄（Db 是连接池的轻量 clone）。
     let db = state.db.clone();
     let body = Body::from_stream(events.map(move |ev| {
@@ -1574,7 +1576,7 @@ async fn services_status(State(state): State<AppState>) -> Json<Value> {
 
 /// True if we hold a live child handle for the named service.
 fn owns_child(state: &AppState, name: &str) -> bool {
-    let mut guard = state.children.lock().unwrap();
+    let mut guard = state.children.lock().unwrap_or_else(|p| p.into_inner());
     let child = match name {
         "ollama" => guard.ollama.as_mut(),
         _ => return false,
@@ -1585,30 +1587,14 @@ fn owns_child(state: &AppState, name: &str) -> bool {
     }
 }
 
-/// Full cleanup: kill owned child processes (AI service, Ollama) then pkill any
-/// external/system-managed instances by name. Shared by the `/api/shutdown`
-/// endpoint and the SIGINT/SIGTERM signal handler so both paths leave no stale
-/// processes behind on the ports.
+/// Clean up child processes spawned by this LLooM instance (never kills unrelated
+/// host processes). Shared by `/api/shutdown` and SIGINT/SIGTERM handlers.
 pub fn shutdown_all(state: &AppState) {
-    // 1. Kill processes we spawned (we hold their Child handles).
-    {
-        let mut guard = state.children.lock().unwrap();
-        if let Some(child) = guard.ollama.as_mut() {
-            let _ = child.kill();
-            guard.ollama = None;
-        }
+    let mut guard = state.children.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut child) = guard.ollama.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    // 2. Kill any external instances we didn't spawn (e.g. started by a
-    //    previous run, or a system-managed Ollama). Matches dev + bundled
-    //    invocation patterns. Platform-native: pkill on Unix, taskkill on Windows.
-    #[cfg(windows)]
-    let _ = Command::new("taskkill")
-        .args(["/IM", "ollama.exe", "/T", "/F"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    #[cfg(not(windows))]
-    let _ = Command::new("pkill").args(["-f", "ollama serve"]).status();
 }
 
 /// `/api/shutdown` kills the whole process — even when the server is bound to a
@@ -1619,30 +1605,57 @@ fn shutdown_peer_allowed(addr: std::net::SocketAddr) -> bool {
 }
 
 async fn shutdown_server(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
 ) -> Response {
     if !shutdown_peer_allowed(addr) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // Spawn a short-delayed task so the HTTP response is flushed before the
-    // process exits. 400ms is enough for axum to write the JSON body back.
-    let s = state.clone();
+    // Notify the server's graceful shutdown future after a brief delay so the
+    // JSON response flushes cleanly and in-flight streams can drain.
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        crate::logging::info("core", "shutdown requested via API, cleaning up...");
-        shutdown_all(&s);
-        crate::logging::info("core", "all services stopped, exiting.");
-        std::process::exit(0);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        crate::logging::info("core", "shutdown requested via API, initiating graceful drain...");
+        shutdown_notify().notify_waiters();
     });
     Json(json!({ "shutting_down": true })).into_response()
 }
 
 // ── System ──
 
+fn allowed_folder_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return None;
+    }
+    let candidate = match trimmed {
+        "data" => crate::config::data_dir(),
+        "logs" => crate::config::log_dir(),
+        _ => std::path::PathBuf::from(trimmed),
+    };
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical.is_dir() {
+        return None;
+    }
+    let allowed_roots = [crate::config::data_dir(), crate::config::log_dir()];
+    let within_allowed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|r| canonical.starts_with(&r))
+            .unwrap_or(false)
+    });
+    if within_allowed {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
 async fn open_folder(Json(body): Json<Value>) -> Json<Value> {
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let ok = crate::processes::reveal_in_file_manager(path);
+    let ok = match allowed_folder_path(path) {
+        Some(dir) => crate::processes::reveal_in_file_manager(&dir.to_string_lossy()),
+        None => false,
+    };
     Json(json!({ "ok": ok }))
 }
 
@@ -2220,15 +2233,19 @@ async fn probe_down_models(db: &db::Db) {
         if crate::health::current_state(&m.name) == "unknown" {
             crate::health::seed_state(db, &m.name, &m.health_state);
         }
-        // 最小试探：1 token、低温度、仅确认可达（不产生有意义的答复）。
+        // 最小试探：1 token、低温度、仅确认可达（不产生有意义的答复），单次探测限时 15s。
         let spec = ai_client::ModelSpec::from(m);
-        let probe_msg = serde_json::json!([{
+        let probe_msg = serde_json::json!({
             "role": "user",
             "content": "ping"
-        }]);
-        let ok = ai_client::chat(&spec, &[probe_msg], 1, 0.0, None)
-            .await
-            .is_ok();
+        });
+        let ok = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            ai_client::chat(&spec, &[probe_msg], 1, 0.0, None),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
         let state = crate::health::record_outcome(db, &m.name, ok);
         if ok {
             crate::logging::info("health", &format!("probe recovered {} → {state}", m.name));
@@ -2297,7 +2314,7 @@ async fn remote_api_guard(
         return StatusCode::FORBIDDEN.into_response();
     }
     if local
-        && (path.starts_with("/api/") || path.starts_with("/v1/"))
+        && (path.starts_with("/api/") || path.starts_with("/v1/") || path == "/metrics")
         && !local_origin_allowed(request.headers())
     {
         return StatusCode::FORBIDDEN.into_response();
@@ -2926,7 +2943,13 @@ fn maybe_shadow_sample(db: db::Db, models: Vec<Model>, task_type: String, query:
     if nanos / 1_000_000_000.0 >= ratio {
         return;
     }
+    static SHADOW_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let sem = Arc::clone(SHADOW_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))));
+    let Ok(permit) = sem.try_acquire_owned() else {
+        return;
+    };
     tokio::spawn(async move {
+        let _permit = permit;
         let _ = run_shadow_pair(&db, models, &task_type, &query, "shadow", true).await;
     });
 }

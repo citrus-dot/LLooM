@@ -480,6 +480,22 @@ pub struct BudgetInput<'a> {
     pub action_on_exceed: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeyAuthError {
+    Invalid,
+    Disabled,
+    Expired,
+    QuotaExceeded,
+    ModelNotAllowed,
+    RateLimited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedApiKey {
+    pub id: i64,
+    pub allowed_models: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: Pool<SqliteConnectionManager>,
@@ -487,7 +503,8 @@ pub struct Db {
 
 impl Db {
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
-        let manager = SqliteConnectionManager::file(path).with_init(|c| {
+        let path_ref = path.as_ref();
+        let manager = SqliteConnectionManager::file(path_ref).with_init(|c| {
             c.execute_batch("PRAGMA journal_mode=WAL;")?;
             c.execute_batch("PRAGMA foreign_keys=ON;")?;
             c.busy_timeout(std::time::Duration::from_millis(3000))?;
@@ -514,6 +531,11 @@ impl Db {
                     ),
                 ],
             )?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600));
         }
         Ok(Self { pool })
     }
@@ -609,6 +631,7 @@ impl Db {
         );
         match res {
             Ok(1) => {
+                drop(conn);
                 let _ = self.seed_cold_start_scores(&filled.name);
                 Ok(())
             }
@@ -679,6 +702,7 @@ impl Db {
         );
         match res {
             Ok(_) => {
+                drop(conn);
                 let _ = self.seed_cold_start_scores(&filled.name);
                 Ok(())
             }
@@ -853,6 +877,7 @@ impl Db {
             placeholders.join(", ")
         );
         conn.execute(&sql, rusqlite::params_from_iter(vals.iter().cloned()))?;
+        drop(conn);
         // P5.c：真实生成（非缓存命中）且 task_type 已知时，把实际输出 token 滚入该角色 avg_out_tokens。
         //     缓存命中/探针（无 task_type）不入样本，避免拉低输出均值。
         if !rec.cache_hit && rec.output_tokens > 0 {
@@ -1022,6 +1047,17 @@ impl Db {
     }
 
     pub fn authenticate_api_key(&self, hash: &str, model: &str) -> Result<Option<i64>> {
+        Ok(self
+            .authenticate_api_key_detailed(hash, model)?
+            .ok()
+            .map(|k| k.id))
+    }
+
+    pub fn authenticate_api_key_detailed(
+        &self,
+        hash: &str,
+        model: &str,
+    ) -> Result<std::result::Result<AuthenticatedApiKey, ApiKeyAuthError>> {
         let conn = self.conn()?;
         type AuthRow = (i64, String, Option<f64>, f64, String, Option<String>, i64);
         let row: Option<AuthRow> = conn
@@ -1030,10 +1066,13 @@ impl Db {
                 params![hash], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
             ).optional()?;
         let Some((id, status, quota, used, allowed, expires, rpm)) = row else {
-            return Ok(None);
+            return Ok(Err(ApiKeyAuthError::Invalid));
         };
-        if status != "active" || quota.is_some_and(|q| used >= q) {
-            return Ok(None);
+        if status != "active" {
+            return Ok(Err(ApiKeyAuthError::Disabled));
+        }
+        if quota.is_some_and(|q| used >= q) {
+            return Ok(Err(ApiKeyAuthError::QuotaExceeded));
         }
         let expired = expires.as_deref().is_some_and(|v| {
             !v.is_empty()
@@ -1048,24 +1087,27 @@ impl Db {
                     .unwrap_or(true)
         });
         if expired {
-            return Ok(None);
+            return Ok(Err(ApiKeyAuthError::Expired));
         }
         let models: Vec<String> = serde_json::from_str(&allowed).unwrap_or_default();
         if !models.is_empty() && model != "auto" && !models.iter().any(|m| m == model) {
-            return Ok(None);
+            return Ok(Err(ApiKeyAuthError::ModelNotAllowed));
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
         if !reserve_rpm_slot(&conn, id, rpm, now)? {
-            return Ok(None);
+            return Ok(Err(ApiKeyAuthError::RateLimited));
         }
         conn.execute(
             "UPDATE api_keys SET last_used_at=CURRENT_TIMESTAMP WHERE id=?1",
             params![id],
         )?;
-        Ok(Some(id))
+        Ok(Ok(AuthenticatedApiKey {
+            id,
+            allowed_models: models,
+        }))
     }
 
     pub fn prune_api_key_requests(&self) -> Result<usize> {
@@ -1764,7 +1806,6 @@ impl Db {
         task_type: &str,
         actual_out: i64,
     ) -> Result<()> {
-        let conn = self.conn()?;
         if actual_out <= 0 {
             return Ok(());
         }
@@ -1775,6 +1816,7 @@ impl Db {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(0.15)
             .clamp(0.01, 0.5);
+        let conn = self.conn()?;
         conn.execute(
             "INSERT INTO model_task_score (model_name, task_type, avg_out_tokens, sample_count, updated_at)
          VALUES (?1, ?2, ?3, 0, CURRENT_TIMESTAMP)
@@ -1921,7 +1963,6 @@ impl Db {
         task_type: &str,
         kind: QualitySignalKind,
     ) -> Result<()> {
-        let conn = self.conn()?;
         let alpha = self
             .get_setting("signal.ewma_alpha")
             .ok()
@@ -1929,6 +1970,7 @@ impl Db {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(0.15)
             .clamp(0.01, 0.5);
+        let conn = self.conn()?;
         let sigma = kind.value();
         let (success, fail, escalation) = match kind {
             QualitySignalKind::Success => (1, 0, 0),
@@ -1987,8 +2029,8 @@ impl Db {
     /// `quality_by_task` 的榜单折算分（按任务分别给分，如 coding 0.8 ≠ math 0.5），缺省回落
     /// 模型 `quality_score`。`INSERT OR IGNORE` 幂等——只补缺，不覆盖任何已在线学习的成效分。
     fn seed_cold_start_scores(&self, model_name: &str) -> Result<usize> {
-        let conn = self.conn()?;
         let m = self.find_model(model_name, true)?;
+        let conn = self.conn()?;
         let tasks: Vec<String> = conn
             .prepare("SELECT task_type FROM routing_policy WHERE task_type IS NOT NULL")?
             .query_map([], |r| r.get::<_, String>(0))?

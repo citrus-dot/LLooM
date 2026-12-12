@@ -3,10 +3,21 @@
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use rusqlite::{params, Connection};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-static EMBEDDER: OnceLock<std::result::Result<EmbedderPool, String>> = OnceLock::new();
+const EMBEDDER_RETRY_COOLDOWN_SECS: u64 = 60;
+
+enum EmbedderState {
+    Uninit,
+    Ready(Arc<EmbedderPool>),
+    Failed { msg: String, at: Instant },
+}
+
+fn embedder_state() -> &'static Mutex<EmbedderState> {
+    static STATE: OnceLock<Mutex<EmbedderState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(EmbedderState::Uninit))
+}
 
 /// P2-3：ONNX 会话不再共用一把全局锁——小容量实例池（最多 2 个会话），
 /// 单实例独占式借出，剩余请求复用空闲槽或在下一个实例上排队。
@@ -81,13 +92,20 @@ impl EmbedderPool {
                     )
                     .is_ok()
                 {
-                    return new_embedder_session();
+                    match new_embedder_session() {
+                        Ok(session) => return Ok(session),
+                        Err(err) => {
+                            self.created
+                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
                 }
                 continue;
             }
             tries += 1;
-            if tries > 1200 {
-                // 约 1 分钟仍无空闲会话：视为系统异常，放弃（调用方降级无缓存）。
+            if tries > 50 {
+                // 约 2.5s 仍无空闲会话：快速放弃，避免阻塞线程池堆积（调用方降级无缓存）。
                 return Err("embedding pool exhausted".to_string());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -150,19 +168,38 @@ impl SemanticCache {
     }
 
     pub fn embed(text: &str) -> std::result::Result<Vec<f32>, String> {
-        let result = EMBEDDER.get_or_init(|| {
-            // 首个会话急切创建：初始化失败（含 dylib 缺失提示）只发生一次并永久缓存。
-            Ok(match new_embedder_session() {
-                Ok(first) => EmbedderPool {
-                    free: Mutex::new(std::collections::VecDeque::from(vec![first])),
-                    created: std::sync::atomic::AtomicUsize::new(1),
-                    max: 2,
+        let pool = {
+            let mut guard = embedder_state()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match &*guard {
+                EmbedderState::Ready(p) => Arc::clone(p),
+                EmbedderState::Failed { msg, at }
+                    if at.elapsed().as_secs() < EMBEDDER_RETRY_COOLDOWN_SECS =>
+                {
+                    return Err(msg.clone());
+                }
+                _ => match new_embedder_session() {
+                    Ok(first) => {
+                        let p = Arc::new(EmbedderPool {
+                            free: Mutex::new(std::collections::VecDeque::from(vec![first])),
+                            created: std::sync::atomic::AtomicUsize::new(1),
+                            max: 2,
+                        });
+                        *guard = EmbedderState::Ready(Arc::clone(&p));
+                        p
+                    }
+                    Err(msg) => {
+                        *guard = EmbedderState::Failed {
+                            msg: msg.clone(),
+                            at: Instant::now(),
+                        };
+                        return Err(msg);
+                    }
                 },
-                Err(msg) => return Err(msg),
-            })
-        });
-        let pool = result.as_ref().map_err(Clone::clone)?;
-        let mut lease = EmbedderLease(pool, Some(pool.instance()?));
+            }
+        };
+        let mut lease = EmbedderLease(&pool, Some(pool.instance()?));
         lease
             .1
             .as_mut()

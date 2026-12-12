@@ -30,33 +30,33 @@ fn task_rules() -> &'static Vec<(&'static str, Vec<Regex>)> {
             (
                 "complex_reasoning",
                 &[
-                    r"(分析|analyze|对比|compare|评估|evaluate)",
-                    r"(方案|plan|策略|strategy|架构|architecture)",
-                    r"(论文|paper|研究|research|综述|review)",
+                    r"(分析|\banalyze\b|对比|\bcompare\b|评估|\bevaluate\b)",
+                    r"(方案|\bplan\b|策略|\bstrategy\b|架构|\barchitecture\b)",
+                    r"(论文|\bpaper\b|研究|\bresearch\b|综述|\breview\b)",
                 ][..],
             ),
             (
                 "coding",
                 &[
-                    r"(写代码|write code|implement|函数|function|class|bug|debug)",
-                    r"(python|java|javascript|go|rust|c\+\+|sql)",
-                    r"(api|endpoint|refactor|优化|重构)",
+                    r"(写代码|\bwrite code\b|\bimplement\b|函数|\bfunction\b|\bclass\b|\bbug\b|\bdebug\b)",
+                    r"(\bpython\b|\bjava\b|\bjavascript\b|\bgo\b|\brust\b|\bc\+\+|\bsql\b)",
+                    r"(\bapi\b|\bendpoint\b|\brefactor\b|优化|重构)",
                 ][..],
             ),
             (
                 "math_logic",
                 &[
-                    r"(数学|math|计算|calculate|方程|equation)",
-                    r"(逻辑|logic|推理|reason|证明|prove)",
-                    r"(概率|probability|统计|statistics)",
+                    r"(数学|\bmath\b|计算|\bcalculate\b|方程|\bequation\b)",
+                    r"(逻辑|\blogic\b|推理|\breason\b|证明|\bprove\b)",
+                    r"(概率|\bprobability\b|统计|\bstatistics\b)",
                 ][..],
             ),
             (
                 "simple_qa",
                 &[
-                    r"^(你好|hi|hello|在吗)",
+                    r"^(你好|\bhi\b|\bhello\b|在吗)",
                     r"(天气|时间|日期)",
-                    r"(翻译|translate)",
+                    r"(翻译|\btranslate\b)",
                 ][..],
             ),
         ];
@@ -285,7 +285,9 @@ pub fn plan_with_mode(input: &PlanInput, mode: PinnedMode) -> Result<PlanOutcome
             ));
             continue;
         }
-        if m.context_window > 0 && input.est_in_tokens + input.est_out_tokens > m.context_window {
+        if m.context_window > 0
+            && input.est_in_tokens.saturating_add(input.est_out_tokens) > m.context_window
+        {
             rejected.push(format!(
                 "{}: ctx {} < est {}+{}",
                 m.name, m.context_window, input.est_in_tokens, input.est_out_tokens

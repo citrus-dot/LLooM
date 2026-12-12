@@ -61,9 +61,19 @@ pub fn parse_decomposition(text: &str) -> Vec<SubTask> {
     let Some(end) = cleaned.rfind(']') else {
         return Vec::new();
     };
+    if start > end {
+        return Vec::new();
+    }
     let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(&cleaned[start..=end]) else {
         return Vec::new();
     };
+    const VALID_TASK_TYPES: [&str; 5] = [
+        "simple_qa",
+        "general",
+        "coding",
+        "math_logic",
+        "complex_reasoning",
+    ];
     rows.into_iter()
         .enumerate()
         .filter_map(|(index, row)| {
@@ -74,6 +84,7 @@ pub fn parse_decomposition(text: &str) -> Vec<SubTask> {
             let id = row
                 .get("id")
                 .and_then(serde_json::Value::as_u64)
+                .filter(|v| *v > 0)
                 .map(|v| v as usize)
                 .unwrap_or(index + 1);
             let depends_on = row
@@ -88,19 +99,26 @@ pub fn parse_decomposition(text: &str) -> Vec<SubTask> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let raw_task_type = row
+                .get("task_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("general");
+            let task_type = if VALID_TASK_TYPES.contains(&raw_task_type) {
+                raw_task_type
+            } else {
+                "general"
+            };
+            let estimated_output_tokens = row
+                .get("estimated_output_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1024)
+                .clamp(16, 32_768) as usize;
             Some(SubTask {
                 id,
                 description,
-                task_type: row
-                    .get("task_type")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("general")
-                    .to_string(),
+                task_type: task_type.to_string(),
                 depends_on,
-                estimated_output_tokens: row
-                    .get("estimated_output_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(1024) as usize,
+                estimated_output_tokens,
             })
         })
         .collect::<Vec<SubTask>>()
@@ -293,5 +311,17 @@ mod orchbench_parity {
         // 缺省 id 按原始行号+1（第三行 → 3）。
         assert_eq!(ids, vec![5, 3], "重复 id 去重保首，缺省 id 按行号");
         assert_eq!(tasks[0].description, "a");
+    }
+
+    #[test]
+    fn parse_decomposition_handles_reversed_brackets_and_clamps_bounds() {
+        assert!(parse_decomposition("] broken [").is_empty());
+        let tasks = parse_decomposition(
+            r#"[{"id":0,"description":"a","task_type":"bogus","estimated_output_tokens":99999999}]"#,
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, 1);
+        assert_eq!(tasks[0].task_type, "general");
+        assert_eq!(tasks[0].estimated_output_tokens, 32_768);
     }
 }

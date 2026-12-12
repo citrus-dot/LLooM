@@ -87,17 +87,16 @@ pub enum ApiKeyRef {
 }
 
 impl ApiKeyRef {
-    /// 空串 → None；其余按 `sk-` 启发式判别。
+    /// 空串 → None；其余按环境变量名规则判别（全大写 `[A-Z_][A-Z0-9_]*` 视为环境变量名，`sk-` 等视为字面密钥）。
     pub fn parse(s: &str) -> Option<Self> {
         if s.is_empty() {
             return None;
         }
-        let is_literal = s.starts_with("sk-") && !s.contains('_');
-        Some(if is_literal {
-            ApiKeyRef::Literal(s.to_string())
+        if crate::config::looks_like_env_var_name(s) {
+            Some(ApiKeyRef::EnvName(s.to_string()))
         } else {
-            ApiKeyRef::EnvName(s.to_string())
-        })
+            Some(ApiKeyRef::Literal(s.to_string()))
+        }
     }
 
     /// 原始字符串（env 名或字面密钥），落库/展示用。

@@ -89,7 +89,10 @@ impl TryFrom<ModelCreate> for Model {
                     .map(LocalCompat::parse)
                     .unwrap_or(LocalCompat::Ollama);
                 let api_base = match c.api_base.as_deref().filter(|s| !s.is_empty()) {
-                    Some(b) => b.to_string(),
+                    Some(b) => {
+                        validate_api_base(b, true)?;
+                        b.to_string()
+                    }
                     None => default_local_base(&compat).to_string(),
                 };
                 Backend::Local { compat, api_base }
@@ -99,9 +102,13 @@ impl TryFrom<ModelCreate> for Model {
                     c.provider.as_deref().map(Provider::parse).ok_or_else(|| {
                         AppError::InvalidRequest("云端模型必须指定 provider".into())
                     })?;
+                let api_base = c.api_base.clone().filter(|s| !s.is_empty());
+                if let Some(ref b) = api_base {
+                    validate_api_base(b, false)?;
+                }
                 Backend::Cloud {
                     provider,
-                    api_base: c.api_base.clone().filter(|s| !s.is_empty()),
+                    api_base,
                     api_key: ApiKeyRef::parse(c.api_key.as_deref().unwrap_or_default()),
                 }
             }
@@ -164,6 +171,64 @@ pub struct ModelPatch {
     pub priority: Option<i64>,
 }
 
+/// 校验模型 `api_base` URL，防止 SSRF 与非 HTTP 协议滥用。
+///
+/// - 仅允许 `http` / `https`（环境变量名如 `DASHSCOPE_API_BASE` 除外）
+/// - 拒绝 URL 中嵌入 `user:pass@` 凭据
+/// - 拒绝云元数据/链路本地地址（`169.254.0.0/16`、`fe80::/10`、`0.0.0.0`、`[::]`）
+/// - 非本地云端模型禁止指向环回地址（`localhost`/`127.0.0.0/8`/`::1`），
+///   防止通过伪造云端端点结合 env key 窃取或探测本机服务
+pub fn validate_api_base(raw: &str, is_local: bool) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    // 允许配置环境变量引用（如 DASHSCOPE_API_BASE）
+    if trimmed.chars().all(|c| c.is_ascii_uppercase() || c == '_') && trimmed.contains('_') {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| AppError::InvalidRequest(format!("api_base 不是合法的 URL: '{trimmed}'")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AppError::InvalidRequest(
+            "api_base 仅允许 http:// 或 https:// 协议".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::InvalidRequest(
+            "api_base 不允许包含内嵌用户名或密码".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::InvalidRequest("api_base 缺少有效主机名".into()))?
+        .to_ascii_lowercase();
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        let is_metadata_or_unspec = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified()
+            }
+        };
+        if is_metadata_or_unspec {
+            return Err(AppError::InvalidRequest(
+                "api_base 不允许指向链路本地或元数据地址".into(),
+            ));
+        }
+        if !is_local && ip.is_loopback() {
+            return Err(AppError::InvalidRequest(
+                "云端模型 api_base 不允许指向本机环回地址，本地服务请使用 kind=local".into(),
+            ));
+        }
+    } else if !is_local && (host_unbracketed == "localhost" || host_unbracketed.ends_with(".localhost")) {
+        return Err(AppError::InvalidRequest(
+            "云端模型 api_base 不允许指向 localhost，本地服务请使用 kind=local".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 掩码哨兵：前端把未修改的掩码值原样传回，此处不当作新值。
 fn is_mask_sentinel(k: &str) -> bool {
     k.starts_with("****")
@@ -192,7 +257,10 @@ impl ModelPatch {
                             },
                         );
                     let api_base = match self.api_base.as_deref().filter(|s| !s.is_empty()) {
-                        Some(b) => b.to_string(),
+                        Some(b) => {
+                            validate_api_base(b, true)?;
+                            b.to_string()
+                        }
                         None => default_local_base(&compat).to_string(),
                     };
                     m.backend = Backend::Local { compat, api_base };
@@ -206,7 +274,10 @@ impl ModelPatch {
                         },
                     };
                     let api_base = match self.api_base.as_deref() {
-                        Some(b) if !b.is_empty() => Some(b.to_string()),
+                        Some(b) if !b.is_empty() => {
+                            validate_api_base(b, false)?;
+                            Some(b.to_string())
+                        }
                         Some(_) => None, // 显式清空
                         None => Some(m.api_base())
                             .filter(|s| !s.is_empty())
@@ -237,6 +308,7 @@ impl ModelPatch {
                         *compat = LocalCompat::parse(c);
                     }
                     if let Some(b) = self.api_base.as_deref().filter(|s| !s.is_empty()) {
+                        validate_api_base(b, true)?;
                         *api_base = b.to_string();
                     }
                     if let Some(k) = self
@@ -257,6 +329,9 @@ impl ModelPatch {
                         *provider = Provider::parse(p);
                     }
                     if let Some(b) = self.api_base.as_deref() {
+                        if !b.is_empty() {
+                            validate_api_base(b, false)?;
+                        }
                         *api_base = if b.is_empty() {
                             None
                         } else {
@@ -598,5 +673,27 @@ mod tests {
         assert_eq!(dto.compat.as_deref(), Some("ollama"));
         assert!(dto.provider.is_none());
         assert_eq!(dto.api_key, "");
+    }
+
+    #[test]
+    fn validate_api_base_blocks_ssrf_and_invalid_schemes() {
+        assert!(validate_api_base("https://api.openai.com/v1", false).is_ok());
+        assert!(validate_api_base("http://127.0.0.1:11434", true).is_ok());
+        assert!(validate_api_base("DASHSCOPE_API_BASE", false).is_ok());
+        // Cloud model cannot point to loopback or cloud metadata IP
+        assert!(validate_api_base("http://127.0.0.1:7861", false).is_err());
+        assert!(validate_api_base("http://localhost:8080", false).is_err());
+        assert!(validate_api_base("http://169.254.169.254/latest/meta-data", true).is_err());
+        assert!(validate_api_base("http://169.254.169.254/latest/meta-data", false).is_err());
+        assert!(validate_api_base("file:///etc/passwd", true).is_err());
+        assert!(validate_api_base("https://user:pass@example.com/v1", false).is_err());
+    }
+
+    #[test]
+    fn api_key_ref_recognizes_underscored_sk_keys() {
+        let key = ApiKeyRef::parse("sk-proj-abc_def_123456").unwrap();
+        assert!(matches!(key, ApiKeyRef::Literal(_)));
+        let env = ApiKeyRef::parse("OPENAI_API_KEY").unwrap();
+        assert!(matches!(env, ApiKeyRef::EnvName(_)));
     }
 }

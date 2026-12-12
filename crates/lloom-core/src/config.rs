@@ -280,17 +280,27 @@ mod env {
         }
     }
 
+    /// Return true when a stored API key string looks like an environment
+    /// variable name (e.g. `OPENAI_API_KEY`) rather than a literal secret.
+    pub fn looks_like_env_var_name(value: &str) -> bool {
+        if value.is_empty() || value.starts_with("sk-") {
+            return false;
+        }
+        let mut chars = value.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_uppercase() || first == '_')
+            && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    }
+
     /// Resolve an API key for a model: value of `api_key_env` var, or the literal
     /// value if it looks like a key (not an env var name).
     pub fn api_key_for(api_key_env: &str) -> String {
         if api_key_env.is_empty() {
             return String::new();
         }
-        // Treat the stored value as a literal key only when it clearly is one
-        // (`sk-...` with no underscore). Anything else is an env-var *name*
-        // (e.g. `DASHSCOPE_API_KEY`) and is read from the process environment.
-        let is_literal_key = api_key_env.starts_with("sk-") && !api_key_env.contains('_');
-        if is_literal_key {
+        if !looks_like_env_var_name(api_key_env) {
             return api_key_env.to_string();
         }
         std::env::var(api_key_env).unwrap_or_default()

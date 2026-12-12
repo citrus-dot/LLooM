@@ -168,15 +168,83 @@ fn key_hash(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
-fn authenticate(db: &db::Db, headers: &HeaderMap, model: &str) -> Option<i64> {
-    let keys = db.list_api_keys().ok()?;
+#[allow(clippy::result_large_err)]
+fn authenticate(
+    db: &db::Db,
+    headers: &HeaderMap,
+    model: &str,
+) -> Result<db::AuthenticatedApiKey, Response> {
+    let keys = db.list_api_keys().map_err(|e| {
+        crate::logging::warn("proxy", &format!("list_api_keys failed: {e}"));
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication store temporarily unavailable",
+            "server_error",
+            "service_unavailable",
+        )
+    })?;
     if keys.is_empty() {
-        return Some(0);
+        return Ok(db::AuthenticatedApiKey {
+            id: 0,
+            allowed_models: Vec::new(),
+        });
     }
-    let token = bearer_token(headers)?;
-    db.authenticate_api_key(&key_hash(token), model)
-        .ok()
-        .flatten()
+    let Some(token) = bearer_token(headers) else {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "Missing or invalid Authorization Bearer token",
+            "invalid_request_error",
+            "invalid_api_key",
+        ));
+    };
+    match db.authenticate_api_key_detailed(&key_hash(token), model) {
+        Ok(Ok(auth)) => Ok(auth),
+        Ok(Err(db::ApiKeyAuthError::Invalid)) => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid API key",
+            "invalid_request_error",
+            "invalid_api_key",
+        )),
+        Ok(Err(db::ApiKeyAuthError::Disabled)) => Err(error_response(
+            StatusCode::FORBIDDEN,
+            "API key is disabled",
+            "invalid_request_error",
+            "api_key_disabled",
+        )),
+        Ok(Err(db::ApiKeyAuthError::Expired)) => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "API key has expired",
+            "invalid_request_error",
+            "api_key_expired",
+        )),
+        Ok(Err(db::ApiKeyAuthError::QuotaExceeded)) => Err(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "API key quota exceeded",
+            "insufficient_quota",
+            "quota_exceeded",
+        )),
+        Ok(Err(db::ApiKeyAuthError::ModelNotAllowed)) => Err(error_response(
+            StatusCode::FORBIDDEN,
+            "Requested model is not allowed for this API key",
+            "invalid_request_error",
+            "model_not_allowed",
+        )),
+        Ok(Err(db::ApiKeyAuthError::RateLimited)) => Err(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "API key rate limit exceeded",
+            "rate_limit_error",
+            "rate_limit_exceeded",
+        )),
+        Err(e) => {
+            crate::logging::warn("proxy", &format!("authenticate_api_key failed: {e}"));
+            Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Authentication store temporarily unavailable",
+                "server_error",
+                "service_unavailable",
+            ))
+        }
+    }
 }
 
 fn estimate_proxy_hold(
@@ -221,16 +289,13 @@ pub async fn chat_completions(
     headers: HeaderMap,
     Json(req): Json<OpenAiChatRequest>,
 ) -> Response {
-    let Some(api_key_id) = authenticate(&state.db, &headers, &req.model) else {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "Invalid API key",
-            "invalid_request_error",
-            "invalid_api_key",
-        );
+    let auth = match authenticate(&state.db, &headers, &req.model) {
+        Ok(a) => a,
+        Err(resp) => return resp,
     };
+    let api_key_id = auth.id;
 
-    // 安全检查与 WebUI chat 路径同规则（security::check 只查当前请求文本）
+    // 安全检查与 WebUI chat 路径同规则（遍历全部 user 消息）
     // 边界校验（习惯③）：畸形 messages 止步于代理边界，不流入 Provider 调用
     if let Err(msg) = crate::server::validate_messages(&req.messages) {
         return error_response(
@@ -240,9 +305,9 @@ pub async fn chat_completions(
             "invalid_messages",
         );
     }
-    let user_text = security::extract_user_text(&req.messages);
     let (block_pii, block_jailbreak) = security::policy(&state.db);
-    let sec = security::check(&user_text, block_pii, block_jailbreak);
+    let (sec, processed_messages) =
+        security::check_messages(&req.messages, block_pii, block_jailbreak);
     if sec.blocked {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -251,21 +316,9 @@ pub async fn chat_completions(
             "content_blocked",
         );
     }
-    let processed_messages: Vec<Value> = if sec.processed_text != user_text {
-        let mut msgs = req.messages.clone();
-        if let Some(last_user) = msgs
-            .iter_mut()
-            .rev()
-            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        {
-            last_user["content"] = Value::String(sec.processed_text.clone());
-        }
-        msgs
-    } else {
-        req.messages.clone()
-    };
+    let user_text = sec.processed_text.clone();
 
-    let models = match state.db.list_models(true) {
+    let all_models = match state.db.list_models(true) {
         Ok(m) if !m.is_empty() => m,
         Ok(_) => {
             return error_response(
@@ -276,19 +329,36 @@ pub async fn chat_completions(
             )
         }
         Err(e) => {
+            crate::logging::warn("proxy", &format!("list_models failed: {e}"));
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("读取模型注册表失败：{e}"),
+                "读取模型注册表失败",
                 "server_error",
                 "internal",
-            )
+            );
         }
     };
+    let models: Vec<Model> = if auth.allowed_models.is_empty() {
+        all_models
+    } else {
+        all_models
+            .into_iter()
+            .filter(|m| auth.allowed_models.iter().any(|a| a == &m.name))
+            .collect()
+    };
+    if models.is_empty() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "当前 API Key 的允许模型白名单中没有可用模型",
+            "invalid_request_error",
+            "model_not_allowed",
+        );
+    }
 
     let classifier = pick_classifier(&models);
     let registered: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
     let route_param = resolve_model_param(&req.model, &registered);
-    let routing = router::route(
+    let mut routing = router::route(
         &state.db,
         &route_param,
         &user_text,
@@ -298,6 +368,21 @@ pub async fn chat_completions(
         "",   // 代理无领域提示（sr_domain 仅 WebUI chat 路径）
     )
     .await;
+    // 若 API Key 配置了 allowed_models，强制约束路由结果与 fallback 链在白名单内，
+    // 避免 "model": "auto" 绕过白名单调用未授权模型。
+    if !auth.allowed_models.is_empty() {
+        routing
+            .fallback_chain
+            .retain(|name| auth.allowed_models.iter().any(|a| a == name));
+        if !auth.allowed_models.iter().any(|a| a == &routing.model) {
+            if let Some(allowed_first) = routing.fallback_chain.first().cloned() {
+                routing.fallback_chain.remove(0);
+                routing.model = allowed_first;
+            } else if let Some(first_allowed) = models.first() {
+                routing.model = first_allowed.name.clone();
+            }
+        }
+    }
 
     let Some(primary) = models.iter().find(|m| m.name == routing.model) else {
         return error_response(
@@ -724,23 +809,28 @@ pub async fn chat_completions(
 
 /// `GET /v1/models`：激活模型列表（`auto` 恒在首位，方便客户端直接选用）。
 pub async fn models_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if authenticate(&state.db, &headers, "auto").is_none() {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "Invalid API key",
-            "invalid_request_error",
-            "invalid_api_key",
-        );
-    }
+    let auth = match authenticate(&state.db, &headers, "auto") {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     let models: Vec<Model> = match state.db.list_models(true) {
-        Ok(m) => m,
+        Ok(m) => {
+            if auth.allowed_models.is_empty() {
+                m
+            } else {
+                m.into_iter()
+                    .filter(|mdl| auth.allowed_models.iter().any(|a| a == &mdl.name))
+                    .collect()
+            }
+        }
         Err(e) => {
+            crate::logging::warn("proxy", &format!("list_models failed: {e}"));
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("读取模型注册表失败：{e}"),
+                "读取模型注册表失败",
                 "server_error",
                 "internal",
-            )
+            );
         }
     };
     let created = now_secs();

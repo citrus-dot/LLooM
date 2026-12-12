@@ -75,13 +75,18 @@ let state: StoreState = {
   pinnedModel: '',
 };
 
-/** L-1：当前进行中的流（仅一条——同会话 loading 锁已保证串行）。 */
-let activeStream: AbortController | null = null;
+/** 按会话 ID 追踪进行中的流，避免切换会话并发生成时互相覆盖或误停。 */
+const activeStreams = new Map<string, AbortController>();
 
-/** 用户点击「停止」：中断在途 SSE。流侧 catch(AbortError) 走 interrupted 收口。 */
+/** 用户点击「停止」：中断当前激活会话的在途 SSE。流侧 catch(AbortError) 走 interrupted 收口。 */
 export function stopGenerate() {
-  activeStream?.abort();
-  activeStream = null;
+  const id = state.activeId;
+  if (!id) return;
+  const controller = activeStreams.get(id);
+  if (controller) {
+    controller.abort();
+    activeStreams.delete(id);
+  }
 }
 
 const listeners = new Set<() => void>();
@@ -264,12 +269,13 @@ export async function send() {
     return;
   }
   // Promote draft → persisted conversation in the store.
+  // Always reset draft so switching conversations mid-persist never leaves draft stuck in loading=true.
   if (targetId === null) {
     const draftMsgs = [...cur.messages, userMsg, placeholder];
     update((s) => ({
       ...s,
       activeId: s.activeId === null ? phase.id : s.activeId,
-      draft: s.activeId === null ? emptyState() : s.draft,
+      draft: emptyState(),
       convMap: {
         ...s.convMap,
         [phase.id]: {
@@ -333,7 +339,7 @@ export async function send() {
   };
 
   const controller = new AbortController();
-  activeStream = controller;
+  activeStreams.set(convId, controller);
 
   try {
     await streamOrchestrate(
@@ -459,7 +465,12 @@ export async function send() {
       reasoning: reasoning || undefined,
       plan: plan.sub_tasks.length ? plan : undefined,
     };
-    await updateMessage(convId, asstSeq, { content: response || '(无返回)', meta });
+    try {
+      await updateMessage(convId, asstSeq, { content: response || '(无返回)', meta });
+    } catch (persistErr) {
+      // 落库失败不应覆盖前端已经成功收到的回答内容
+      console.warn('[chatStore] updateMessage failed:', persistErr);
+    }
     setConv(convId, (c) => ({
       ...c,
       messages: c.messages.map((m, i) =>
@@ -504,7 +515,7 @@ export async function send() {
       loading: false,
     }));
   } finally {
-    if (activeStream === controller) activeStream = null;
+    if (activeStreams.get(convId) === controller) activeStreams.delete(convId);
   }
 }
 
