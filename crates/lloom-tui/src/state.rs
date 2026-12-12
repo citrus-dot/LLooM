@@ -1,5 +1,7 @@
-//! TUI state machine: transcript, multi-line composer, interactive pickers, and wizards.
+//! TUI state machine: transcript, multi-line composer (with modalkit Vim), bottom Ex command bar,
+//! interactive pickers, and step-by-step wizards.
 
+use crate::vim::VimEngine;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -57,259 +59,62 @@ pub enum TranscriptEntry {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VimMode {
-    Insert,
-    Normal,
+/// Bottom Ex command line (`:...`), modeled after Vim and `iamb`.
+#[derive(Debug, Clone, Default)]
+pub struct CommandBar {
+    pub input: String,
+    pub selected: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VimPending {
-    None,
-    Delete, // d...
-    Change, // c...
-    Yank,   // y...
-    Goto,   // g...
-}
-
-/// Multi-line text input supporting cursor movement, Shift+Enter/Ctrl+J newlines,
-/// bracketed paste, history navigation, and optional Vim modal editing.
-#[derive(Debug)]
+/// Multi-line chat input composer.
+/// - Standard mode (default): direct UTF-8 editing, `/` triggers slash-command autocomplete.
+/// - Vim mode (`/vim` or `--vim`): backed by `modalkit`'s full Vim engine; composer is pure chat,
+///   while commands live in the bottom `:` Ex command bar.
+#[derive(Default)]
 pub struct Composer {
     pub text: String,
-    /// Byte offset into `text` (always on a UTF-8 char boundary).
+    /// Byte offset into `text` (used in standard mode; Vim mode reads cursor from `vim`).
     pub cursor: usize,
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub draft_before_history: String,
     pub vim_enabled: bool,
-    pub vim_mode: VimMode,
-    pub vim_pending: VimPending,
-    pub yank_buf: String,
-    pub undo_stack: Vec<(String, usize)>,
-    pub redo_stack: Vec<(String, usize)>,
-}
-
-impl Default for Composer {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            cursor: 0,
-            history: Vec::new(),
-            history_idx: None,
-            draft_before_history: String::new(),
-            vim_enabled: false,
-            vim_mode: VimMode::Insert,
-            vim_pending: VimPending::None,
-            yank_buf: String::new(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-        }
-    }
+    pub vim: VimEngine,
 }
 
 impl Composer {
-    pub fn save_undo(&mut self) {
-        if self
-            .undo_stack
-            .last()
-            .is_some_and(|(t, c)| t == &self.text && *c == self.cursor)
-        {
+    pub fn enable_vim(&mut self, enabled: bool) {
+        if enabled == self.vim_enabled {
             return;
         }
-        self.undo_stack.push((self.text.clone(), self.cursor));
-        if self.undo_stack.len() > 100 {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
-    }
-
-    pub fn undo(&mut self) {
-        if let Some((prev_text, prev_cursor)) = self.undo_stack.pop() {
-            self.redo_stack.push((self.text.clone(), self.cursor));
-            self.text = prev_text;
-            self.cursor = prev_cursor.min(self.text.len());
-        }
-    }
-
-    pub fn redo(&mut self) {
-        if let Some((next_text, next_cursor)) = self.redo_stack.pop() {
-            self.undo_stack.push((self.text.clone(), self.cursor));
-            self.text = next_text;
-            self.cursor = next_cursor.min(self.text.len());
-        }
-    }
-
-    pub fn current_line_bounds(&self) -> (usize, usize) {
-        let start = self.text[..self.cursor]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let end = self.text[self.cursor..]
-            .find('\n')
-            .map(|i| self.cursor + i)
-            .unwrap_or(self.text.len());
-        (start, end)
-    }
-
-    pub fn move_up_line(&mut self) -> bool {
-        let (line_start, _) = self.current_line_bounds();
-        if line_start == 0 {
-            return false;
-        }
-        let col_chars = self.text[line_start..self.cursor].chars().count();
-        let prev_end = line_start - 1;
-        let prev_start = self.text[..prev_end]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let target_offset = self.text[prev_start..prev_end]
-            .char_indices()
-            .nth(col_chars)
-            .map(|(i, _)| prev_start + i)
-            .unwrap_or(prev_end);
-        self.cursor = target_offset;
-        true
-    }
-
-    pub fn move_down_line(&mut self) -> bool {
-        let (line_start, line_end) = self.current_line_bounds();
-        if line_end >= self.text.len() {
-            return false;
-        }
-        let col_chars = self.text[line_start..self.cursor].chars().count();
-        let next_start = line_end + 1;
-        let next_end = self.text[next_start..]
-            .find('\n')
-            .map(|i| next_start + i)
-            .unwrap_or(self.text.len());
-        let target_offset = self.text[next_start..next_end]
-            .char_indices()
-            .nth(col_chars)
-            .map(|(i, _)| next_start + i)
-            .unwrap_or(next_end);
-        self.cursor = target_offset;
-        true
-    }
-
-    pub fn move_first_non_ws(&mut self) {
-        let (start, end) = self.current_line_bounds();
-        let rel = self.text[start..end]
-            .char_indices()
-            .find(|(_, c)| !c.is_whitespace())
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        self.cursor = start + rel;
-    }
-
-    pub fn word_forward_pos(&self) -> usize {
-        let rest = &self.text[self.cursor..];
-        let mut iter = rest.char_indices().peekable();
-        if let Some(&(_, first)) = iter.peek() {
-            if is_word_char(first) {
-                while iter.peek().is_some_and(|&(_, c)| is_word_char(c)) {
-                    iter.next();
-                }
-            } else if !first.is_whitespace() {
-                while iter
-                    .peek()
-                    .is_some_and(|&(_, c)| !c.is_whitespace() && !is_word_char(c))
-                {
-                    iter.next();
-                }
+        if enabled {
+            self.vim = VimEngine::new();
+            if !self.text.is_empty() {
+                self.vim.set_text(&self.text);
             }
-            while iter.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
-                iter.next();
-            }
-        }
-        iter.peek()
-            .map(|&(i, _)| self.cursor + i)
-            .unwrap_or(self.text.len())
-    }
-
-    pub fn word_backward_pos(&self) -> usize {
-        let before = &self.text[..self.cursor];
-        let mut chars: Vec<(usize, char)> = before.char_indices().collect();
-        while chars.last().is_some_and(|&(_, c)| c.is_whitespace()) {
-            chars.pop();
-        }
-        let Some(&(_, last)) = chars.last() else {
-            return 0;
-        };
-        if is_word_char(last) {
-            while chars.len() > 1 && is_word_char(chars[chars.len() - 2].1) {
-                chars.pop();
-            }
+            self.vim.enter_insert();
         } else {
-            while chars.len() > 1
-                && !chars[chars.len() - 2].1.is_whitespace()
-                && !is_word_char(chars[chars.len() - 2].1)
-            {
-                chars.pop();
-            }
+            let current = self.vim.get_text();
+            self.text = current;
+            self.cursor = self.text.len();
         }
-        chars.last().map(|&(i, _)| i).unwrap_or(0)
+        self.vim_enabled = enabled;
     }
 
-    pub fn word_end_pos(&self) -> usize {
-        let rest = &self.text[self.cursor..];
-        let mut iter = rest.char_indices().peekable();
-        // Advance past current char
-        iter.next();
-        while iter.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
-            iter.next();
-        }
-        let Some((mut last_i, first)) = iter.peek().copied() else {
-            return self.text.len();
-        };
-        if is_word_char(first) {
-            while let Some(&(i, c)) = iter.peek() {
-                if is_word_char(c) {
-                    last_i = i;
-                    iter.next();
-                } else {
-                    break;
-                }
-            }
+    pub fn display_text(&self) -> String {
+        if self.vim_enabled {
+            self.vim.get_text()
         } else {
-            while let Some(&(i, c)) = iter.peek() {
-                if !c.is_whitespace() && !is_word_char(c) {
-                    last_i = i;
-                    iter.next();
-                } else {
-                    break;
-                }
-            }
+            self.text.clone()
         }
-        self.cursor + last_i
-    }
-
-    pub fn delete_range(&mut self, start: usize, end: usize) {
-        if start >= end || end > self.text.len() {
-            return;
-        }
-        self.save_undo();
-        self.yank_buf = self.text[start..end].to_string();
-        self.text.drain(start..end);
-        self.cursor = start.min(self.text.len());
-    }
-
-    pub fn delete_current_line(&mut self) {
-        self.save_undo();
-        let (start, end) = self.current_line_bounds();
-        self.yank_buf = self.text[start..end].to_string();
-        if end < self.text.len() {
-            self.text.drain(start..=end);
-        } else if start > 0 {
-            self.text.drain(start - 1..end);
-        } else {
-            self.text.clear();
-        }
-        self.cursor = start.min(self.text.len());
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        if self.vim_enabled {
+            self.vim.get_text().is_empty()
+        } else {
+            self.text.is_empty()
+        }
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -319,6 +124,10 @@ impl Composer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        if self.vim_enabled {
+            self.vim.insert_paste(s);
+            return;
+        }
         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
@@ -389,14 +198,22 @@ impl Composer {
     }
 
     pub fn clear(&mut self) -> String {
-        self.cursor = 0;
         self.history_idx = None;
-        std::mem::take(&mut self.text)
+        if self.vim_enabled {
+            self.vim.clear()
+        } else {
+            self.cursor = 0;
+            std::mem::take(&mut self.text)
+        }
     }
 
     pub fn set_text(&mut self, value: String) {
-        self.cursor = value.len();
-        self.text = value;
+        if self.vim_enabled {
+            self.vim.set_text(&value);
+        } else {
+            self.cursor = value.len();
+            self.text = value;
+        }
     }
 
     pub fn push_history(&mut self, value: String) {
@@ -419,14 +236,15 @@ impl Composer {
         }
         let next_idx = match self.history_idx {
             None => {
-                self.draft_before_history = self.text.clone();
+                self.draft_before_history = self.display_text();
                 self.history.len() - 1
             }
             Some(0) => 0,
             Some(i) => i - 1,
         };
         self.history_idx = Some(next_idx);
-        self.set_text(self.history[next_idx].clone());
+        let entry = self.history[next_idx].clone();
+        self.set_text(entry);
     }
 
     pub fn history_next(&mut self) {
@@ -436,7 +254,8 @@ impl Composer {
         if idx + 1 < self.history.len() {
             let next_idx = idx + 1;
             self.history_idx = Some(next_idx);
-            self.set_text(self.history[next_idx].clone());
+            let entry = self.history[next_idx].clone();
+            self.set_text(entry);
         } else {
             self.history_idx = None;
             let draft = std::mem::take(&mut self.draft_before_history);
@@ -444,8 +263,12 @@ impl Composer {
         }
     }
 
-    /// Returns the slash-command query if the composer starts with `/` and has no spaces/newlines yet.
+    /// Returns the slash-command query in standard (non-Vim) mode when composer starts with `/`.
+    /// In Vim mode the composer is purely for chat; commands go to the bottom `:` command bar.
     pub fn slash_prefix(&self) -> Option<&str> {
+        if self.vim_enabled {
+            return None;
+        }
         let t = self.text.as_str();
         if !t.starts_with('/') || t.contains('\n') || t.contains(' ') {
             return None;
@@ -523,7 +346,6 @@ impl PickerModal {
     }
 }
 
-/// Step-by-step single-line wizard (e.g. `/model add`), avoiding overflowing multi-field forms.
 #[derive(Debug, Clone)]
 pub struct WizardStep {
     pub key: &'static str,
@@ -563,11 +385,8 @@ pub struct ActiveStream {
     pub conv_id: Option<String>,
     pub asst_seq: Option<i64>,
     pub started_at: std::time::Instant,
-    /// Unterminated partial line currently streaming (displayed live above composer).
     pub partial_line: String,
-    /// Active `syntect` code highlighter when streaming inside a fenced code block.
     pub code_hl: Option<crate::highlight::CodeHighlighter>,
-    /// Whether we have already emitted the leading blank line for this assistant turn.
     pub started_output: bool,
 }
 
@@ -580,14 +399,13 @@ pub struct AppState {
     pub conversation_id: Option<String>,
     pub conversation_title: Option<String>,
     pub last_user_query: Option<String>,
-    /// Completed entries queued to be flushed into the terminal's native scrollback.
     pub pending_entries: Vec<TranscriptEntry>,
-    /// Pre-formatted lines queued for immediate live streaming into native scrollback.
     pub pending_raw_lines: Vec<ratatui::text::Line<'static>>,
-    /// Currently streaming assistant response (holds accumulated content/meta/plan).
     pub live_assistant: Option<TranscriptEntry>,
     pub composer: Composer,
     pub slash_selected: usize,
+    /// Active bottom Ex command bar (`:...`) opened from Vim Normal mode.
+    pub cmd_bar: Option<CommandBar>,
     pub picker: Option<PickerModal>,
     pub wizard: Option<PromptWizard>,
     pub active_stream: Option<ActiveStream>,
@@ -600,10 +418,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(server_url: String, pinned_model: Option<String>, vim_enabled: bool) -> Self {
-        let composer = Composer {
-            vim_enabled,
-            ..Default::default()
-        };
+        let mut composer = Composer::default();
+        if vim_enabled {
+            composer.enable_vim(true);
+        }
         Self {
             server_url,
             connected: false,
@@ -618,6 +436,7 @@ impl AppState {
             live_assistant: None,
             composer,
             slash_selected: 0,
+            cmd_bar: None,
             picker: None,
             wizard: None,
             active_stream: None,
@@ -658,10 +477,6 @@ impl AppState {
     }
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,37 +506,12 @@ mod tests {
     }
 
     #[test]
-    fn composer_slash_prefix_detection() {
+    fn composer_slash_prefix_disabled_in_vim_mode() {
         let mut c = Composer::default();
         c.set_text("/mod".into());
         assert_eq!(c.slash_prefix(), Some("/mod"));
-        c.set_text("/model qwen".into());
+        c.enable_vim(true);
         assert_eq!(c.slash_prefix(), None);
-        c.set_text("hello".into());
-        assert_eq!(c.slash_prefix(), None);
-    }
-
-    #[test]
-    fn vim_motions_delete_and_undo_work() {
-        let mut c = Composer::default();
-        c.set_text("hello world\nsecond line".into());
-        c.cursor = 0;
-        assert_eq!(c.word_forward_pos(), 6); // "world"
-        c.cursor = 6;
-        assert_eq!(c.word_end_pos(), 10); // 'd'
-        assert_eq!(c.word_backward_pos(), 0); // "hello"
-
-        assert!(c.move_down_line());
-        assert_eq!(&c.text[c.cursor..], " line");
-        assert!(c.move_up_line());
-        assert_eq!(&c.text[c.cursor..c.cursor + 5], "world");
-
-        c.delete_current_line();
-        assert_eq!(c.text, "second line");
-        assert_eq!(c.yank_buf, "hello world");
-        c.undo();
-        assert_eq!(c.text, "hello world\nsecond line");
-        c.redo();
-        assert_eq!(c.text, "second line");
+        assert_eq!(c.display_text(), "/mod");
     }
 }

@@ -6,6 +6,7 @@ mod commands;
 mod highlight;
 mod state;
 mod ui;
+mod vim;
 
 use crossterm::cursor::{self, SetCursorStyle};
 use crossterm::event::{

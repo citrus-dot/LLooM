@@ -109,10 +109,13 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
 
 pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
     let q = prefix.trim().to_ascii_lowercase();
-    if q.is_empty() || q == "/" {
+    let needle = q
+        .strip_prefix('/')
+        .or_else(|| q.strip_prefix(':'))
+        .unwrap_or(&q);
+    if needle.is_empty() {
         return SLASH_COMMANDS.iter().collect();
     }
-    let needle = q.strip_prefix('/').unwrap_or(&q);
     let mut starts: Vec<&'static SlashCommandSpec> = Vec::new();
     let mut contains: Vec<&'static SlashCommandSpec> = Vec::new();
     for cmd in SLASH_COMMANDS {
@@ -140,7 +143,14 @@ pub async fn execute_slash_command(
 ) -> CommandEffect {
     let trimmed = raw.trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let raw_cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let cmd = if let Some(rest) = raw_cmd.strip_prefix(':') {
+        format!("/{rest}")
+    } else if raw_cmd.starts_with('/') {
+        raw_cmd
+    } else {
+        format!("/{raw_cmd}")
+    };
     let arg = parts.next().unwrap_or("").trim();
 
     match cmd.as_str() {
@@ -308,15 +318,14 @@ pub async fn execute_slash_command(
                 "off" | "0" | "false" => false,
                 _ => !state.composer.vim_enabled,
             };
-            state.composer.vim_enabled = next;
-            state.composer.vim_mode = crate::state::VimMode::Insert;
-            state.composer.vim_pending = crate::state::VimPending::None;
+            state.composer.enable_vim(next);
+            state.cmd_bar = None;
             state.push_info(
-                "Vim 输入模式",
+                "Vim 输入模式（modalkit）",
                 vec![if next {
-                    "已开启 Vim 模式（Esc 切 Normal，i/a/o 切 Insert，支持 hjkl/wbe/dd/dw/cw/yy/p/u）。".into()
+                    "已开启 Vim 模式：输入框仅用于聊天编辑，Esc 切 Normal，Normal 下按 : 在底栏输入指令（如 :model / :resume / :vim off / :q）。".into()
                 } else {
-                    "已关闭 Vim 模式，恢复标准输入。".into()
+                    "已关闭 Vim 模式，恢复标准输入（输入框中以 / 触发指令）。".into()
                 }],
             );
         }

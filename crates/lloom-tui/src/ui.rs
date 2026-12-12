@@ -1,9 +1,7 @@
 //! Codex / Antigravity style inline ratatui rendering (no fullscreen, no top header bar).
 
 use crate::commands::match_commands;
-use crate::state::{
-    AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry, VimMode, VimPending,
-};
+use crate::state::{AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -270,7 +268,7 @@ pub fn format_entry_lines(
 }
 
 /// Render only the compact inline bottom viewport (no fullscreen, no top bar).
-pub fn render(frame: &mut Frame, state: &AppState) {
+pub fn render(frame: &mut Frame, state: &mut AppState) {
     let pal = palette();
     let area = frame.area();
 
@@ -284,35 +282,43 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         return;
     }
 
-    let composer_lines = state.composer.text.split('\n').count().clamp(1, 5) as u16;
+    let composer_text = state.composer.display_text();
+    let composer_lines = composer_text.split('\n').count().clamp(1, 5) as u16;
     let composer_height = composer_lines + 2; // top + bottom border
     let status_height: u16 = 1;
     let available_above = area.height.saturating_sub(composer_height + status_height);
 
-    let slash_matches = state
-        .composer
-        .slash_prefix()
-        .map(match_commands)
-        .unwrap_or_default();
+    // Command completion popup: triggered by bottom `:` bar in Vim mode, or `/` in standard mode.
+    let (cmd_matches, cmd_selected, cmd_sigil) = if let Some(ref bar) = state.cmd_bar {
+        if !bar.input.contains(' ') {
+            (match_commands(&bar.input), bar.selected, ':')
+        } else {
+            (Vec::new(), 0, ':')
+        }
+    } else if let Some(prefix) = state.composer.slash_prefix() {
+        (match_commands(prefix), state.slash_selected, '/')
+    } else {
+        (Vec::new(), 0, '/')
+    };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(available_above), // Dynamic area: slash popup OR live stream preview
+            Constraint::Length(available_above), // Dynamic area: command popup OR live stream line
             Constraint::Length(composer_height), // Composer input
-            Constraint::Length(status_height),   // 1-line compact footer hint
+            Constraint::Length(status_height),   // Bottom status / Ex command bar (:)
         ])
         .split(area);
 
     if available_above > 0 {
-        if !slash_matches.is_empty() {
-            render_slash_popup(frame, chunks[0], &slash_matches, state.slash_selected, &pal);
+        if !cmd_matches.is_empty() {
+            render_command_popup(frame, chunks[0], &cmd_matches, cmd_selected, cmd_sigil, &pal);
         } else if state.is_streaming() {
             render_live_line(frame, chunks[0], state, &pal);
         }
     }
 
-    render_composer(frame, chunks[1], state, &pal);
+    render_composer(frame, chunks[1], state, &composer_text, &pal);
     render_footer(frame, chunks[2], state, &pal);
 }
 
@@ -475,11 +481,12 @@ pub fn format_assistant_footer(
     lines
 }
 
-fn render_slash_popup(
+fn render_command_popup(
     frame: &mut Frame,
     area: Rect,
     matches: &[&crate::commands::SlashCommandSpec],
     selected: usize,
+    sigil: char,
     pal: &Palette,
 ) {
     let max_rows = area.height.saturating_sub(2) as usize;
@@ -511,14 +518,14 @@ fn render_slash_popup(
             } else {
                 Style::default().fg(pal.muted)
             };
+            let display_name = format!("{sigil}{}", cmd.name.trim_start_matches('/'));
             Line::from(vec![
                 Span::styled(prefix.to_string(), name_style),
-                Span::styled(format!("{:<12}", cmd.name), name_style),
+                Span::styled(format!("{display_name:<12}"), name_style),
                 Span::styled(cmd.description.to_string(), desc_style),
             ])
         })
         .collect();
-    // Anchor the popup to the bottom of the available area (just above the composer).
     let popup_h = (visible_count as u16) + 2;
     let popup_area = Rect {
         x: area.x,
@@ -527,17 +534,25 @@ fn render_slash_popup(
         height: popup_h,
     };
     let block = Block::default()
-        .title(" / 命令（Tab 补全 · Enter 执行）")
+        .title(format!(" {sigil} 命令（Tab 补全 · Enter 执行）"))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pal.primary));
     frame.render_widget(Paragraph::new(rows).block(block), popup_area);
 }
 
-fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
-    let is_vim_normal = state.composer.vim_enabled && state.composer.vim_mode == VimMode::Normal;
+fn render_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    composer_text: &str,
+    pal: &Palette,
+) {
+    let is_vim_normal = state.composer.vim_enabled && state.composer.vim.is_normal_mode();
     let border_color = if state.is_streaming() {
         pal.warn
+    } else if state.cmd_bar.is_some() {
+        pal.border
     } else if is_vim_normal {
         pal.primary
     } else if state.composer.slash_prefix().is_some() {
@@ -552,7 +567,15 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palett
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let display_lines: Vec<Line<'static>> = if state.composer.is_empty() {
+    let placeholder = if state.is_streaming() {
+        "生成中… 按 Esc 停止"
+    } else if state.composer.vim_enabled {
+        "输入聊天内容…（Esc 切 Normal，Normal 下按 : 输入指令）"
+    } else {
+        "Ask anything, or type / for commands…"
+    };
+
+    let display_lines: Vec<Line<'static>> = if composer_text.is_empty() {
         vec![Line::from(vec![
             Span::styled(
                 "❯ ",
@@ -560,19 +583,10 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palett
                     .fg(pal.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                if state.is_streaming() {
-                    "生成中… 按 Esc 停止"
-                } else {
-                    "Ask anything, or type / for commands…"
-                },
-                Style::default().fg(pal.muted),
-            ),
+            Span::styled(placeholder, Style::default().fg(pal.muted)),
         ])]
     } else {
-        state
-            .composer
-            .text
+        composer_text
             .split('\n')
             .enumerate()
             .map(|(idx, l)| {
@@ -591,11 +605,24 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palett
     };
     frame.render_widget(Paragraph::new(display_lines), inner);
 
-    if inner.width > 2 && inner.height > 0 {
-        let before = &state.composer.text[..state.composer.cursor];
-        let row = before.matches('\n').count() as u16;
-        let last_line = before.rsplit('\n').next().unwrap_or("");
-        let col = 2 + last_line.width() as u16;
+    // Position cursor inside composer only when bottom Ex command bar is inactive.
+    if state.cmd_bar.is_none() && inner.width > 2 && inner.height > 0 {
+        let (row, col_display_w) = if state.composer.vim_enabled {
+            let (r, c_chars) = state.composer.vim.cursor_row_col();
+            let line_str = composer_text.split('\n').nth(r).unwrap_or("");
+            let prefix_w: usize = line_str
+                .chars()
+                .take(c_chars)
+                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                .sum();
+            (r as u16, prefix_w as u16)
+        } else {
+            let before = &state.composer.text[..state.composer.cursor];
+            let r = before.matches('\n').count() as u16;
+            let last_line = before.rsplit('\n').next().unwrap_or("");
+            (r, last_line.width() as u16)
+        };
+        let col = 2 + col_display_w;
         let cx = inner.x + col.min(inner.width.saturating_sub(1));
         let cy = inner.y + row.min(inner.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
@@ -603,23 +630,37 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palett
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
+    // When Ex command bar is active (iamb / Vim style), the bottom status line becomes `:...`.
+    if let Some(ref bar) = state.cmd_bar {
+        let line = Line::from(vec![
+            Span::styled(
+                ":",
+                Style::default()
+                    .fg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(bar.input.clone(), Style::default().fg(pal.text)),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        let cx = area.x + 1 + bar.input.width() as u16;
+        if cx < area.x + area.width {
+            frame.set_cursor_position((cx, area.y));
+        }
+        return;
+    }
+
     let mut spans: Vec<Span<'static>> = Vec::new();
     if state.composer.vim_enabled {
-        let (mode_text, mode_color) = match state.composer.vim_mode {
-            VimMode::Normal => {
-                let pend = match state.composer.vim_pending {
-                    VimPending::None => "",
-                    VimPending::Delete => " d",
-                    VimPending::Change => " c",
-                    VimPending::Yank => " y",
-                    VimPending::Goto => " g",
-                };
-                (format!(" [NORMAL{pend}]"), pal.primary)
-            }
-            VimMode::Insert => (" [INSERT]".to_string(), pal.success),
+        let badge = state.composer.vim.mode_badge();
+        let mode_color = if badge.contains("INSERT") {
+            pal.success
+        } else if badge.contains("VISUAL") {
+            pal.warn
+        } else {
+            pal.primary
         };
         spans.push(Span::styled(
-            mode_text,
+            format!(" [{badge}]"),
             Style::default()
                 .fg(mode_color)
                 .add_modifier(Modifier::BOLD),
@@ -659,9 +700,14 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
                 " · Esc 停止生成 · Ctrl+O 思考链",
                 Style::default().fg(pal.warn),
             ));
+        } else if state.composer.vim_enabled {
+            spans.push(Span::styled(
+                " · : 指令 · Esc Normal · Enter 发送 · Ctrl+C 退出",
+                Style::default().fg(pal.muted),
+            ));
         } else {
             spans.push(Span::styled(
-                " · / 指令 · Shift+Enter 换行 · Ctrl+C 退出",
+                " · / 指令 · /vim 开启Vim · Shift+Enter 换行 · Ctrl+C 退出",
                 Style::default().fg(pal.muted),
             ));
         }

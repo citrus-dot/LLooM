@@ -6,10 +6,11 @@ use crate::commands::{
     CommandEffect,
 };
 use crate::state::{
-    ActiveStream, AppState, MessageStatus, PickerKind, PlanView, ResponseMeta, SubTaskView,
-    TranscriptEntry, VimMode, VimPending,
+    ActiveStream, AppState, CommandBar, MessageStatus, PickerKind, PlanView, ResponseMeta,
+    SubTaskView, TranscriptEntry,
 };
 use crate::ui;
+use crate::vim::{VimCursorShape, VimOutcome};
 use crossterm::cursor::{MoveTo, SetCursorStyle};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -63,29 +64,38 @@ pub async fn run(
     health_interval.tick().await;
     let mut stream_rx: Option<mpsc::UnboundedReceiver<StreamMessage>> = None;
 
-    let mut last_cursor_vim_normal: Option<bool> = None;
+    let mut last_cursor_shape: Option<Option<VimCursorShape>> = None;
 
     loop {
-        let is_vim_normal = state.composer.vim_enabled
-            && state.composer.vim_mode == VimMode::Normal
+        let desired_cursor = if state.composer.vim_enabled
             && state.picker.is_none()
-            && state.wizard.is_none();
-        if last_cursor_vim_normal != Some(is_vim_normal) {
-            let style = if state.composer.vim_enabled {
-                if is_vim_normal {
-                    SetCursorStyle::SteadyBlock
-                } else {
-                    SetCursorStyle::SteadyBar
-                }
+            && state.wizard.is_none()
+        {
+            if state.cmd_bar.is_some() {
+                Some(VimCursorShape::Bar)
             } else {
-                SetCursorStyle::DefaultUserShape
+                Some(state.composer.vim.cursor_shape())
+            }
+        } else {
+            None
+        };
+        if last_cursor_shape != Some(desired_cursor) {
+            let style = match desired_cursor {
+                Some(VimCursorShape::Block) => SetCursorStyle::SteadyBlock,
+                Some(VimCursorShape::Bar) => SetCursorStyle::SteadyBar,
+                Some(VimCursorShape::Underline) => SetCursorStyle::SteadyUnderScore,
+                None => SetCursorStyle::DefaultUserShape,
             };
             let _ = execute!(stdout(), style);
-            last_cursor_vim_normal = Some(is_vim_normal);
+            last_cursor_shape = Some(desired_cursor);
         }
 
         let want_expanded = state.picker.is_some()
             || state.wizard.is_some()
+            || state
+                .cmd_bar
+                .as_ref()
+                .is_some_and(|b| !b.input.contains(' ') && !match_commands(&b.input).is_empty())
             || state
                 .composer
                 .slash_prefix()
@@ -106,7 +116,7 @@ pub async fn run(
         }
 
         terminal
-            .draw(|f| ui::render(f, &state))
+            .draw(|f| ui::render(f, &mut state))
             .map_err(|e| format!("终端渲染失败: {e}"))?;
 
         if state.should_quit {
@@ -378,7 +388,10 @@ async fn refresh_status(client: &ApiClient, state: &mut AppState) {
 }
 
 fn handle_paste(text: &str, state: &mut AppState) {
-    if let Some(ref mut wizard) = state.wizard {
+    if let Some(ref mut bar) = state.cmd_bar {
+        bar.input.push_str(&text.replace(['\r', '\n'], ""));
+        bar.selected = 0;
+    } else if let Some(ref mut wizard) = state.wizard {
         wizard.input.push_str(&text.replace(['\r', '\n'], ""));
     } else if let Some(ref mut picker) = state.picker {
         picker.filter.push_str(&text.replace(['\r', '\n'], ""));
@@ -398,9 +411,10 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
             state.status_hint = "正在停止生成…".into();
             return KeyAction::None;
         }
-        if state.picker.is_some() || state.wizard.is_some() {
+        if state.picker.is_some() || state.wizard.is_some() || state.cmd_bar.is_some() {
             state.picker = None;
             state.wizard = None;
+            state.cmd_bar = None;
             return KeyAction::None;
         }
         let now = Instant::now();
@@ -426,6 +440,10 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
         return KeyAction::None;
     }
 
+    if state.cmd_bar.is_some() {
+        return handle_cmd_bar_key(key, state, client).await;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
         state.show_reasoning = !state.show_reasoning;
         state.status_hint = if state.show_reasoning {
@@ -440,31 +458,71 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
         return KeyAction::ClearTerminal;
     }
 
-    if key.code == KeyCode::Esc {
-        if let Some(ref active) = state.active_stream {
-            active.cancel.notify_waiters();
-            state.status_hint = "正在停止生成…".into();
-        } else if state.composer.vim_enabled {
-            if state.composer.vim_mode == VimMode::Insert {
-                state.composer.vim_mode = VimMode::Normal;
-                state.composer.vim_pending = VimPending::None;
-                // Vim convention: leaving insert moves cursor left by 1 if not at line start.
-                let (line_start, _) = state.composer.current_line_bounds();
-                if state.composer.cursor > line_start {
-                    state.composer.move_left();
-                }
-            } else {
-                state.composer.vim_pending = VimPending::None;
+    // Vim mode (powered by `modalkit`): composer is pure chat, `:` opens bottom Ex command bar.
+    if state.composer.vim_enabled {
+        if key.code == KeyCode::Esc {
+            if let Some(ref active) = state.active_stream {
+                active.cancel.notify_waiters();
+                state.status_hint = "正在停止生成…".into();
+                return KeyAction::None;
             }
-        } else if !state.composer.is_empty() {
-            state.composer.clear();
+            let _ = state.composer.vim.handle_key(key);
+            return KeyAction::None;
+        }
+        // Multiline newline shortcuts (Shift+Enter / Alt+Enter / Ctrl+Enter / Ctrl+J / LF)
+        if (key.code == KeyCode::Enter
+            && key.modifiers.intersects(
+                KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+            ))
+            || key.code == KeyCode::Char('\n')
+            || (key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            state.composer.vim.insert_newline();
+            return KeyAction::None;
+        }
+        // Plain Enter submits chat message directly (composer is purely for chat in Vim mode).
+        if key.code == KeyCode::Enter {
+            let current = state.composer.display_text();
+            if state.composer.vim.is_insert_mode() && current.ends_with('\\') {
+                // Trailing `\` + Enter fallback newline
+                let _ = state
+                    .composer
+                    .vim
+                    .handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+                state.composer.vim.insert_newline();
+                return KeyAction::None;
+            }
+            if state.is_streaming() {
+                state.status_hint = "当前正在生成，按 Esc 可停止".into();
+                return KeyAction::None;
+            }
+            let raw = state.composer.clear();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return KeyAction::None;
+            }
+            state.composer.push_history(trimmed.to_string());
+            return start_chat_turn(trimmed.to_string(), state, client)
+                .await
+                .map(KeyAction::StartStream)
+                .unwrap_or(KeyAction::None);
+        }
+
+        // Delegate all Vim motions, operators, visual selections, undo/redo, registers to modalkit.
+        if state.composer.vim.handle_key(key) == VimOutcome::OpenCommandBar {
+            state.cmd_bar = Some(CommandBar::default());
         }
         return KeyAction::None;
     }
 
-    // Vim Normal mode dispatch
-    if state.composer.vim_enabled && state.composer.vim_mode == VimMode::Normal {
-        return handle_vim_normal_key(key, state, client).await;
+    if key.code == KeyCode::Esc {
+        if let Some(ref active) = state.active_stream {
+            active.cancel.notify_waiters();
+            state.status_hint = "正在停止生成…".into();
+        } else if !state.composer.is_empty() {
+            state.composer.clear();
+        }
+        return KeyAction::None;
     }
 
     // Slash completion navigation when composer starts with `/`
@@ -584,34 +642,76 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
     KeyAction::None
 }
 
-async fn handle_vim_normal_key(
+/// Handle input while the bottom Ex command bar (`:...`) is active.
+async fn handle_cmd_bar_key(
     key: KeyEvent,
     state: &mut AppState,
     client: &ApiClient,
 ) -> KeyAction {
-    // Ctrl+R: redo
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
-        state.composer.vim_pending = VimPending::None;
-        state.composer.redo();
+    let Some(mut bar) = state.cmd_bar.take() else {
         return KeyAction::None;
-    }
+    };
+    let matches = if !bar.input.contains(' ') {
+        match_commands(&bar.input)
+    } else {
+        Vec::new()
+    };
 
-    // Enter in Normal mode submits the composer (same as Insert Enter)
-    if key.code == KeyCode::Enter {
-        state.composer.vim_pending = VimPending::None;
-        if state.is_streaming() {
-            state.status_hint = "当前正在生成，按 Esc 可停止".into();
+    match key.code {
+        KeyCode::Esc => {
+            // Cancel command bar and return to Normal mode.
             return KeyAction::None;
         }
-        let raw = state.composer.clear();
-        state.composer.vim_mode = VimMode::Insert;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        KeyCode::Backspace => {
+            if bar.input.is_empty() {
+                // Native Vim behavior: Backspace on empty `:` closes command bar.
+                return KeyAction::None;
+            }
+            bar.input.pop();
+            bar.selected = 0;
+            state.cmd_bar = Some(bar);
             return KeyAction::None;
         }
-        state.composer.push_history(trimmed.to_string());
-        if trimmed.starts_with('/') {
-            return match execute_slash_command(trimmed, state, client).await {
+        KeyCode::Up if !matches.is_empty() => {
+            bar.selected = if bar.selected == 0 {
+                matches.len() - 1
+            } else {
+                bar.selected - 1
+            };
+            state.cmd_bar = Some(bar);
+            return KeyAction::None;
+        }
+        KeyCode::Down if !matches.is_empty() => {
+            bar.selected = (bar.selected + 1) % matches.len();
+            state.cmd_bar = Some(bar);
+            return KeyAction::None;
+        }
+        KeyCode::Tab if !matches.is_empty() => {
+            let chosen = matches[bar.selected.min(matches.len() - 1)];
+            bar.input = format!("{} ", chosen.name.trim_start_matches('/'));
+            bar.selected = 0;
+            state.cmd_bar = Some(bar);
+            return KeyAction::None;
+        }
+        KeyCode::Enter => {
+            let trimmed = bar.input.trim().to_string();
+            if trimmed.is_empty() {
+                return KeyAction::None;
+            }
+            let to_run = if !trimmed.contains(' ') && !matches.is_empty() {
+                let exact = matches
+                    .iter()
+                    .any(|c| c.name.trim_start_matches('/') == trimmed);
+                if exact {
+                    format!(":{trimmed}")
+                } else {
+                    let chosen = matches[bar.selected.min(matches.len() - 1)];
+                    format!(":{}", chosen.name.trim_start_matches('/'))
+                }
+            } else {
+                format!(":{trimmed}")
+            };
+            return match execute_slash_command(&to_run, state, client).await {
                 CommandEffect::None => KeyAction::None,
                 CommandEffect::ClearTerminal => KeyAction::ClearTerminal,
                 CommandEffect::SendQuery(q) => start_chat_turn(q, state, client)
@@ -620,193 +720,17 @@ async fn handle_vim_normal_key(
                     .unwrap_or(KeyAction::None),
             };
         }
-        return start_chat_turn(trimmed.to_string(), state, client)
-            .await
-            .map(KeyAction::StartStream)
-            .unwrap_or(KeyAction::None);
-    }
-
-    let pending = state.composer.vim_pending;
-    state.composer.vim_pending = VimPending::None;
-
-    if pending != VimPending::None {
-        handle_vim_pending(pending, key.code, state);
-        return KeyAction::None;
-    }
-
-    match key.code {
-        // Mode transitions to Insert
-        KeyCode::Char('i') => {
-            state.composer.save_undo();
-            state.composer.vim_mode = VimMode::Insert;
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            bar.input.push(c);
+            bar.selected = 0;
+            state.cmd_bar = Some(bar);
+            return KeyAction::None;
         }
-        KeyCode::Char('a') => {
-            state.composer.save_undo();
-            state.composer.move_right();
-            state.composer.vim_mode = VimMode::Insert;
+        _ => {
+            state.cmd_bar = Some(bar);
         }
-        KeyCode::Char('I') => {
-            state.composer.save_undo();
-            state.composer.move_first_non_ws();
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        KeyCode::Char('A') => {
-            state.composer.save_undo();
-            state.composer.move_end();
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        KeyCode::Char('o') => {
-            state.composer.save_undo();
-            state.composer.move_end();
-            state.composer.insert_char('\n');
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        KeyCode::Char('O') => {
-            state.composer.save_undo();
-            state.composer.move_home();
-            state.composer.insert_char('\n');
-            state.composer.move_left();
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        KeyCode::Char('s') => {
-            state.composer.save_undo();
-            state.composer.delete();
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        KeyCode::Char('S') => {
-            let (start, end) = state.composer.current_line_bounds();
-            state.composer.delete_range(start, end);
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        KeyCode::Char('C') => {
-            let start = state.composer.cursor;
-            let (_, end) = state.composer.current_line_bounds();
-            state.composer.delete_range(start, end);
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        // Motions
-        KeyCode::Char('h') | KeyCode::Left => state.composer.move_left(),
-        KeyCode::Char('l') | KeyCode::Right => state.composer.move_right(),
-        KeyCode::Char('k') | KeyCode::Up => {
-            if !state.composer.move_up_line() {
-                state.composer.history_prev();
-            }
-        }
-        KeyCode::Char('j') | KeyCode::Down => {
-            if !state.composer.move_down_line() {
-                state.composer.history_next();
-            }
-        }
-        KeyCode::Char('0') | KeyCode::Home => state.composer.move_home(),
-        KeyCode::Char('^') => state.composer.move_first_non_ws(),
-        KeyCode::Char('$') | KeyCode::End => state.composer.move_end(),
-        KeyCode::Char('w') => {
-            let pos = state.composer.word_forward_pos();
-            state.composer.cursor = pos;
-        }
-        KeyCode::Char('b') => {
-            let pos = state.composer.word_backward_pos();
-            state.composer.cursor = pos;
-        }
-        KeyCode::Char('e') => {
-            let pos = state.composer.word_end_pos();
-            state.composer.cursor = pos;
-        }
-        KeyCode::Char('G') => {
-            state.composer.cursor = state.composer.text.len();
-        }
-        // Single-key edits
-        KeyCode::Char('x') => {
-            state.composer.save_undo();
-            state.composer.delete();
-        }
-        KeyCode::Char('X') => {
-            state.composer.save_undo();
-            state.composer.backspace();
-        }
-        KeyCode::Char('D') => {
-            let start = state.composer.cursor;
-            let (_, end) = state.composer.current_line_bounds();
-            state.composer.delete_range(start, end);
-        }
-        KeyCode::Char('p') => {
-            if !state.composer.yank_buf.is_empty() {
-                state.composer.save_undo();
-                state.composer.move_right();
-                let y = state.composer.yank_buf.clone();
-                state.composer.insert_str(&y);
-            }
-        }
-        KeyCode::Char('P') => {
-            if !state.composer.yank_buf.is_empty() {
-                state.composer.save_undo();
-                let y = state.composer.yank_buf.clone();
-                state.composer.insert_str(&y);
-            }
-        }
-        KeyCode::Char('u') => state.composer.undo(),
-        // Pending operators
-        KeyCode::Char('d') => state.composer.vim_pending = VimPending::Delete,
-        KeyCode::Char('c') => state.composer.vim_pending = VimPending::Change,
-        KeyCode::Char('y') => state.composer.vim_pending = VimPending::Yank,
-        KeyCode::Char('g') => state.composer.vim_pending = VimPending::Goto,
-        _ => {}
     }
     KeyAction::None
-}
-
-fn handle_vim_pending(pending: VimPending, code: KeyCode, state: &mut AppState) {
-    match (pending, code) {
-        (VimPending::Goto, KeyCode::Char('g')) => {
-            state.composer.cursor = 0;
-        }
-        (VimPending::Delete, KeyCode::Char('d')) => {
-            state.composer.delete_current_line();
-        }
-        (VimPending::Change, KeyCode::Char('c')) => {
-            let (start, end) = state.composer.current_line_bounds();
-            state.composer.delete_range(start, end);
-            state.composer.vim_mode = VimMode::Insert;
-        }
-        (VimPending::Yank, KeyCode::Char('y')) => {
-            let (start, end) = state.composer.current_line_bounds();
-            state.composer.yank_buf = state.composer.text[start..end].to_string();
-            state.status_hint = "已复制当前行".into();
-        }
-        (VimPending::Delete | VimPending::Change, KeyCode::Char('w')) => {
-            let start = state.composer.cursor;
-            let end = state.composer.word_forward_pos();
-            state.composer.delete_range(start, end);
-            if pending == VimPending::Change {
-                state.composer.vim_mode = VimMode::Insert;
-            }
-        }
-        (VimPending::Delete | VimPending::Change, KeyCode::Char('b')) => {
-            let end = state.composer.cursor;
-            let start = state.composer.word_backward_pos();
-            state.composer.delete_range(start, end);
-            if pending == VimPending::Change {
-                state.composer.vim_mode = VimMode::Insert;
-            }
-        }
-        (VimPending::Delete | VimPending::Change, KeyCode::Char('$')) => {
-            let start = state.composer.cursor;
-            let (_, end) = state.composer.current_line_bounds();
-            state.composer.delete_range(start, end);
-            if pending == VimPending::Change {
-                state.composer.vim_mode = VimMode::Insert;
-            }
-        }
-        (VimPending::Delete | VimPending::Change, KeyCode::Char('0')) => {
-            let (start, _) = state.composer.current_line_bounds();
-            let end = state.composer.cursor;
-            state.composer.delete_range(start, end);
-            if pending == VimPending::Change {
-                state.composer.vim_mode = VimMode::Insert;
-            }
-        }
-        _ => {}
-    }
 }
 
 async fn handle_picker_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) {
