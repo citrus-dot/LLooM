@@ -126,13 +126,22 @@ impl VimEngine {
         }
     }
 
-    /// Force-return to Normal mode regardless of current sub-mode (Insert / Visual / OperatorPending).
+    /// Always send `Esc` to `modalkit` so any pending sub-mode (Insert, Visual,
+    /// OperationPending, Command, CharSearchSuffix) cleanly resets back to Normal.
     pub fn force_normal(&mut self) {
-        for _ in 0..3 {
-            if self.is_normal_mode() {
-                break;
+        let esc = TerminalKey::from(MkKeyEvent::new(MkKeyCode::Esc, MkKeyModifiers::NONE));
+        self.bindings.input_key(esc);
+        while let Some((act, ctx)) = self.bindings.pop() {
+            if let Action::Editor(ed) = act {
+                let vctx = ViewportContext::<Cursor>::default();
+                let cctx = (self.gid, &vctx, &ctx);
+                let _ = self.buffer.editor_command(&ed, &cctx, &mut self.store);
             }
-            let _ = self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        // If we were nested (e.g. OperatorPending / Command), send one more Esc if still not Normal.
+        if !self.is_normal_mode() {
+            self.bindings.input_key(esc);
+            while self.bindings.pop().is_some() {}
         }
     }
 
@@ -168,11 +177,11 @@ impl VimEngine {
         let was_normal = self.is_normal_mode();
         self.bindings.input_key(tk);
         let mut outcome = VimOutcome::Handled;
+        let mut reset_to_normal = false;
         while let Some((act, ctx)) = self.bindings.pop() {
             match act {
                 Action::Editor(ed) => {
-                    // Guard: never allow raw text insertion while still in Normal mode
-                    // (except explicit commands that transition mode first).
+                    // Guard: never allow raw text insertion while staying in Normal mode.
                     if was_normal
                         && self.is_normal_mode()
                         && matches!(ed, modalkit::actions::EditorAction::InsertText(_))
@@ -189,20 +198,21 @@ impl VimEngine {
                 Action::Repeat(r) => {
                     self.bindings.repeat(r, Some(ctx));
                 }
-                Action::CommandBar(CommandBarAction::Focus(_, CommandType::Command, _)) => {
-                    // Return bindings to Normal mode (CommandBar is rendered & handled by our bottom bar).
-                    self.bindings.input_key(TerminalKey::from(MkKeyEvent::new(
-                        MkKeyCode::Esc,
-                        MkKeyModifiers::NONE,
-                    )));
-                    while self.bindings.pop().is_some() {}
-                    outcome = VimOutcome::OpenCommandBar;
+                Action::CommandBar(CommandBarAction::Focus(_, cmd_type, _)) => {
+                    // Exit modalkit's internal Command mode immediately so it never traps
+                    // future keypresses (we render and handle the bottom `:` bar ourselves).
+                    reset_to_normal = true;
+                    if cmd_type == CommandType::Command {
+                        outcome = VimOutcome::OpenCommandBar;
+                    }
                 }
                 _ => {
-                    // Unhandled actions (e.g. Window/Tab) are ignored in single-composer mode.
                     let _ = ctx;
                 }
             }
+        }
+        if reset_to_normal {
+            self.force_normal();
         }
         outcome
     }
@@ -301,10 +311,14 @@ mod tests {
         vim.handle_key(KeyEvent::new(KeyCode::Char('你'), KeyModifiers::NONE));
         assert_eq!(vim.get_text(), "hello world");
 
-        // force_normal reliably returns from Insert/Visual to Normal
-        vim.enter_insert();
-        assert!(vim.is_insert_mode());
-        vim.force_normal();
+        // Pressing `/` (search) or `d` (pending op) must not trap `i` from entering Insert
+        vim.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         assert!(vim.is_normal_mode());
+        vim.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        vim.force_normal();
+        vim.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(vim.is_insert_mode());
+        vim.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert!(vim.get_text().contains('!'));
     }
 }
