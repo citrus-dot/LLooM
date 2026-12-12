@@ -6,7 +6,7 @@ mod commands;
 mod state;
 mod ui;
 
-use clap::Parser;
+use crossterm::cursor;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -16,11 +16,14 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use std::io::{self, stdout};
+use std::io::{self, stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static KB_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+use clap::Parser;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -97,12 +100,25 @@ async fn main() {
     {
         KB_ENHANCED.store(true, Ordering::SeqCst);
     }
+    let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
     let inline_height = inline_viewport_height();
+    // Read initial cursor row ONCE before EventStream starts reading stdin.
+    let init_y = cursor::position().map(|(_, y)| y).unwrap_or(0);
+    let top_y = if init_y + inline_height <= term_h {
+        init_y
+    } else {
+        let extra = (init_y + inline_height).saturating_sub(term_h);
+        for _ in 0..extra {
+            let _ = out.write_all(b"\r\n");
+        }
+        let _ = out.flush();
+        term_h.saturating_sub(inline_height)
+    };
     let backend = CrosstermBackend::new(out);
     let mut terminal = match Terminal::with_options(
         backend,
         TerminalOptions {
-            viewport: Viewport::Inline(inline_height),
+            viewport: Viewport::Fixed(Rect::new(0, top_y, term_w, inline_height)),
         },
     ) {
         Ok(t) => t,
@@ -114,7 +130,7 @@ async fn main() {
     };
 
     let init_state = state::AppState::new(api_client.base_url().to_string(), args.model);
-    let result = app::run(&mut terminal, api_client, init_state, args.session).await;
+    let result = app::run(&mut terminal, api_client, init_state, args.session, top_y).await;
 
     let _ = terminal.clear();
     restore_terminal();

@@ -19,6 +19,7 @@ use crossterm::style::{
 use crossterm::terminal::{Clear as TermClear, ClearType};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::style::{Color as RtColor, Modifier};
 use ratatui::text::Line;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -27,15 +28,17 @@ use std::io::{stdout, Stdout, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
+use unicode_width::UnicodeWidthChar;
 
 pub async fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     client: ApiClient,
     mut state: AppState,
     initial_session: Option<String>,
+    mut viewport_y: u16,
 ) -> Result<(), String> {
     refresh_status(&client, &mut state).await;
-    flush_lines_to_scrollback(terminal, ui::welcome_lines(&state))?;
+    flush_lines_to_scrollback(terminal, &mut viewport_y, ui::welcome_lines(&state))?;
 
     if let Some(cid) = initial_session {
         let opt = crate::state::PickerOption {
@@ -60,7 +63,7 @@ pub async fn run(
             for entry in &drained {
                 out_lines.extend(ui::format_entry_lines(entry, state.show_reasoning, state.tick));
             }
-            flush_lines_to_scrollback(terminal, out_lines)?;
+            flush_lines_to_scrollback(terminal, &mut viewport_y, out_lines)?;
         }
 
         terminal
@@ -82,15 +85,27 @@ pub async fn run(
                             KeyAction::None => {}
                             KeyAction::StartStream(rx) => stream_rx = Some(rx),
                             KeyAction::ClearTerminal => {
-                                let _ = execute!(stdout(), TermClear(ClearType::All));
-                                let _ = terminal.clear();
+                                let mut out = stdout();
+                                let _ = execute!(out, MoveTo(0, 0), TermClear(ClearType::All));
+                                viewport_y = 0;
+                                reanchor_viewport(terminal, viewport_y)?;
                             }
                         }
                     }
                     Some(Ok(Event::Paste(text))) => {
                         handle_paste(&text, &mut state);
                     }
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Resize(w, h))) => {
+                        let inline_h = crate::inline_viewport_height();
+                        viewport_y = viewport_y.min(h.saturating_sub(inline_h));
+                        *terminal = Terminal::with_options(
+                            CrosstermBackend::new(stdout()),
+                            TerminalOptions {
+                                viewport: Viewport::Fixed(Rect::new(0, viewport_y, w, inline_h)),
+                            },
+                        )
+                        .map_err(|e| format!("调整视口失败: {e}"))?;
+                    }
                     Some(Err(_)) | None => break,
                     _ => {}
                 }
@@ -142,22 +157,69 @@ fn map_color(c: RtColor) -> Option<CtColor> {
     }
 }
 
+fn line_visual_rows(line: &Line<'_>, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(0);
+            if col + w > width && col > 0 {
+                rows += 1;
+                col = w;
+            } else {
+                col += w;
+            }
+        }
+    }
+    rows
+}
+
+fn reanchor_viewport(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    top_y: u16,
+) -> Result<(), String> {
+    let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+    let height = crate::inline_viewport_height();
+    let clamped_y = top_y.min(term_h.saturating_sub(height));
+    *terminal = Terminal::with_options(
+        CrosstermBackend::new(stdout()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, clamped_y, term_w, height)),
+        },
+    )
+    .map_err(|e| format!("重建内联视口失败: {e}"))?;
+    Ok(())
+}
+
 /// Write styled lines directly to stdout as native UTF-8 + ANSI text, bypassing
-/// ratatui's cell-grid `insert_before` (which emits extra spaces after CJK wide chars).
-/// Afterwards re-anchor the inline viewport cleanly below the printed lines.
+/// ratatui's cell-grid `insert_before` (which emits extra spaces after CJK wide chars)
+/// and re-anchoring via `Viewport::Fixed` (never queries stdin cursor position).
 fn flush_lines_to_scrollback(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    viewport_y: &mut u16,
     lines: Vec<Line<'static>>,
 ) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
-    let top_y = terminal.get_frame().area().y;
-    let mut out = stdout();
-    execute!(out, MoveTo(0, top_y), TermClear(ClearType::FromCursorDown))
-        .map_err(|e| format!("清理视口失败: {e}"))?;
+    let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+    let width = term_w.max(1) as usize;
+    let height = crate::inline_viewport_height();
 
+    let mut out = stdout();
+    execute!(
+        out,
+        MoveTo(0, *viewport_y),
+        TermClear(ClearType::FromCursorDown)
+    )
+    .map_err(|e| format!("清理视口失败: {e}"))?;
+
+    let mut printed_rows: usize = 0;
     for line in &lines {
+        printed_rows += line_visual_rows(line, width);
         for span in &line.spans {
             if let Some(fg) = span.style.fg.and_then(map_color) {
                 let _ = execute!(out, SetForegroundColor(fg));
@@ -172,17 +234,21 @@ fn flush_lines_to_scrollback(
         }
         let _ = out.write_all(b"\r\n");
     }
+
+    // Track cursor row without issuing a DSR stdin query (which races EventStream).
+    let after_y = (*viewport_y as usize + printed_rows).min(term_h.saturating_sub(1) as usize) as u16;
+    if after_y + height <= term_h {
+        *viewport_y = after_y;
+    } else {
+        let extra = (after_y + height).saturating_sub(term_h);
+        for _ in 0..extra {
+            let _ = out.write_all(b"\r\n");
+        }
+        *viewport_y = term_h.saturating_sub(height);
+    }
     let _ = out.flush();
 
-    let height = crate::inline_viewport_height();
-    *terminal = Terminal::with_options(
-        CrosstermBackend::new(stdout()),
-        TerminalOptions {
-            viewport: Viewport::Inline(height),
-        },
-    )
-    .map_err(|e| format!("重建内联视口失败: {e}"))?;
-    Ok(())
+    reanchor_viewport(terminal, *viewport_y)
 }
 
 enum KeyAction {
