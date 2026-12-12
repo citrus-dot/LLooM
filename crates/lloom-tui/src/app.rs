@@ -698,7 +698,7 @@ async fn start_chat_turn(
         asst_seq,
         started_at: Instant::now(),
         partial_line: String::new(),
-        code_lang: None,
+        code_hl: None,
         started_output: false,
     });
     Some(rx)
@@ -717,7 +717,7 @@ fn flush_final_stream_lines(
         started = a.started_output;
         if !a.partial_line.is_empty() {
             let tail = std::mem::take(&mut a.partial_line);
-            if let Some(line) = ui::format_markdown_line(&tail, &mut a.code_lang) {
+            if let Some(line) = ui::format_markdown_line(&tail, &mut a.code_hl) {
                 state.pending_raw_lines.push(line);
             }
             started = true;
@@ -727,9 +727,9 @@ fn flush_final_stream_lines(
     // emit the full Markdown content now.
     if !started && !content.is_empty() {
         state.pending_raw_lines.push(Line::default());
-        let mut code_lang: Option<String> = None;
+        let mut code_hl: Option<crate::highlight::CodeHighlighter> = None;
         for l in content.lines() {
-            if let Some(line) = ui::format_markdown_line(l, &mut code_lang) {
+            if let Some(line) = ui::format_markdown_line(l, &mut code_hl) {
                 state.pending_raw_lines.push(line);
             }
         }
@@ -967,7 +967,7 @@ fn apply_sse_event(ev: SseEvent, state: &mut AppState) {
                         let completed = active.partial_line[..nl].trim_end_matches('\r').to_string();
                         active.partial_line.drain(..=nl);
                         if let Some(line) =
-                            ui::format_markdown_line(&completed, &mut active.code_lang)
+                            ui::format_markdown_line(&completed, &mut active.code_hl)
                         {
                             state.pending_raw_lines.push(line);
                         }

@@ -341,22 +341,25 @@ fn render_live_line(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palet
     frame.render_widget(Paragraph::new(line), row_area);
 }
 
-/// Format a single streaming Markdown line into a styled `Line` while updating `code_lang`.
-/// Code blocks render as borderless syntax-highlighted code.
-pub fn format_markdown_line(raw: &str, code_lang: &mut Option<String>) -> Option<Line<'static>> {
+/// Format a single streaming Markdown line into a styled `Line` while updating `code_hl`.
+/// Code blocks render as borderless `syntect`-highlighted code.
+pub fn format_markdown_line(
+    raw: &str,
+    code_hl: &mut Option<crate::highlight::CodeHighlighter>,
+) -> Option<Line<'static>> {
     let pal = palette();
     let trimmed = raw.trim_start();
     if let Some(lang) = trimmed.strip_prefix("```") {
-        if code_lang.is_some() {
-            *code_lang = None;
+        if code_hl.is_some() {
+            *code_hl = None;
             return Some(Line::default());
         } else {
-            *code_lang = Some(lang.trim().to_string());
+            *code_hl = Some(crate::highlight::CodeHighlighter::new(lang));
             return Some(Line::default());
         }
     }
-    if let Some(lang) = code_lang.as_deref() {
-        return Some(crate::highlight::highlight_code_line(raw, lang));
+    if let Some(hl) = code_hl.as_mut() {
+        return Some(hl.highlight_line(raw));
     }
     if let Some(heading) = trimmed.strip_prefix("### ") {
         return Some(Line::from(Span::styled(
@@ -774,9 +777,9 @@ fn render_wizard_inline(frame: &mut Frame, area: Rect, wizard: &PromptWizard, pa
 }
 
 fn render_markdown_lines(content: &str, out: &mut Vec<Line<'static>>, _pal: &Palette) {
-    let mut code_lang: Option<String> = None;
+    let mut code_hl: Option<crate::highlight::CodeHighlighter> = None;
     for raw in content.lines() {
-        if let Some(line) = format_markdown_line(raw, &mut code_lang) {
+        if let Some(line) = format_markdown_line(raw, &mut code_hl) {
             out.push(line);
         }
     }

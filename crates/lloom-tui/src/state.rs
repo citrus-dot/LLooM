@@ -327,8 +327,8 @@ pub struct ActiveStream {
     pub started_at: std::time::Instant,
     /// Unterminated partial line currently streaming (displayed live above composer).
     pub partial_line: String,
-    /// Language tag if the live Markdown stream is currently inside a fenced code block.
-    pub code_lang: Option<String>,
+    /// Active `syntect` code highlighter when streaming inside a fenced code block.
+    pub code_hl: Option<crate::highlight::CodeHighlighter>,
     /// Whether we have already emitted the leading blank line for this assistant turn.
     pub started_output: bool,
 }
