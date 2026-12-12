@@ -392,10 +392,8 @@ pub struct ActiveStream {
     pub cancel: Arc<Notify>,
     pub conv_id: Option<String>,
     pub asst_seq: Option<i64>,
+    pub entry_idx: usize,
     pub started_at: std::time::Instant,
-    pub partial_line: String,
-    pub code_hl: Option<crate::highlight::CodeHighlighter>,
-    pub started_output: bool,
 }
 
 pub struct AppState {
@@ -407,9 +405,7 @@ pub struct AppState {
     pub conversation_id: Option<String>,
     pub conversation_title: Option<String>,
     pub last_user_query: Option<String>,
-    pub pending_entries: Vec<TranscriptEntry>,
-    pub pending_raw_lines: Vec<ratatui::text::Line<'static>>,
-    pub live_assistant: Option<TranscriptEntry>,
+    pub transcript: Vec<TranscriptEntry>,
     pub composer: Composer,
     pub slash_selected: usize,
     /// Active bottom Ex command bar (`:...`) opened from Vim Normal mode.
@@ -418,6 +414,8 @@ pub struct AppState {
     pub wizard: Option<PromptWizard>,
     pub active_stream: Option<ActiveStream>,
     pub show_reasoning: bool,
+    /// Lines scrolled up from the bottom of the transcript (0 = pinned to latest).
+    pub scroll_from_bottom: u16,
     pub status_hint: String,
     pub tick: u64,
     pub should_quit: bool,
@@ -439,9 +437,7 @@ impl AppState {
             conversation_id: None,
             conversation_title: None,
             last_user_query: None,
-            pending_entries: Vec::new(),
-            pending_raw_lines: Vec::new(),
-            live_assistant: None,
+            transcript: Vec::new(),
             composer,
             slash_selected: 0,
             cmd_bar: None,
@@ -449,6 +445,7 @@ impl AppState {
             wizard: None,
             active_stream: None,
             show_reasoning: false,
+            scroll_from_bottom: 0,
             status_hint: String::new(),
             tick: 0,
             should_quit: false,
@@ -457,23 +454,26 @@ impl AppState {
     }
 
     pub fn push_entry(&mut self, entry: TranscriptEntry) {
-        self.pending_entries.push(entry);
+        self.transcript.push(entry);
+        self.scroll_from_bottom = 0;
     }
 
     pub fn push_info(&mut self, title: impl Into<String>, lines: Vec<String>) {
-        self.pending_entries.push(TranscriptEntry::System {
+        self.transcript.push(TranscriptEntry::System {
             title: title.into(),
             lines,
             is_error: false,
         });
+        self.scroll_from_bottom = 0;
     }
 
     pub fn push_error(&mut self, title: impl Into<String>, message: impl Into<String>) {
-        self.pending_entries.push(TranscriptEntry::System {
+        self.transcript.push(TranscriptEntry::System {
             title: title.into(),
             lines: vec![message.into()],
             is_error: true,
         });
+        self.scroll_from_bottom = 0;
     }
 
     pub fn is_streaming(&self) -> bool {

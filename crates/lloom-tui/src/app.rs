@@ -1,4 +1,4 @@
-//! Main async event loop for inline Codex-style TUI.
+//! Main async event loop for fullscreen ratatui TUI (iamb-aligned).
 
 use crate::client::{ApiClient, SseEvent, StreamMessage};
 use crate::commands::{
@@ -11,42 +11,27 @@ use crate::state::{
 };
 use crate::ui;
 use crate::vim::{VimCursorShape, VimOutcome};
-use crossterm::cursor::{MoveTo, SetCursorStyle};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::style::{
-    Attribute, Color as CtColor, Print, ResetColor, SetAttribute, SetForegroundColor,
+use crossterm::cursor::SetCursorStyle;
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use crossterm::terminal::{Clear as TermClear, ClearType, ScrollUp};
+use crossterm::execute;
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
-use ratatui::style::{Color as RtColor, Modifier};
-use ratatui::text::Line;
-use ratatui::{Terminal, TerminalOptions, Viewport};
+use ratatui::Terminal;
 use serde_json::{json, Value};
-use std::io::{stdout, Stdout, Write};
+use std::io::{stdout, Stdout};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
-use unicode_width::UnicodeWidthChar;
 
 pub async fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     client: ApiClient,
     mut state: AppState,
     initial_session: Option<String>,
-    mut viewport_y: u16,
 ) -> Result<(), String> {
-    let mut last_term_size = crossterm::terminal::size().unwrap_or((80, 24));
-    let mut current_viewport_h = crate::inline_viewport_height_for(last_term_size.1, false);
     refresh_status(&client, &mut state).await;
-    flush_lines_to_scrollback(
-        terminal,
-        &mut viewport_y,
-        current_viewport_h,
-        ui::welcome_lines(&state),
-    )?;
 
     if let Some(cid) = initial_session {
         let opt = crate::state::PickerOption {
@@ -63,7 +48,6 @@ pub async fn run(
     let mut health_interval = tokio::time::interval(Duration::from_secs(30));
     health_interval.tick().await;
     let mut stream_rx: Option<mpsc::UnboundedReceiver<StreamMessage>> = None;
-
     let mut last_cursor_shape: Option<Option<VimCursorShape>> = None;
 
     loop {
@@ -90,31 +74,6 @@ pub async fn run(
             last_cursor_shape = Some(desired_cursor);
         }
 
-        let want_expanded = state.picker.is_some()
-            || state.wizard.is_some()
-            || state
-                .cmd_bar
-                .as_ref()
-                .is_some_and(|b| !b.input.contains(' ') && !match_commands(&b.input).is_empty())
-            || state
-                .composer
-                .slash_prefix()
-                .is_some_and(|p| !match_commands(p).is_empty());
-        let desired_h = crate::inline_viewport_height(want_expanded);
-        if desired_h != current_viewport_h {
-            resize_inline_viewport(terminal, &mut viewport_y, desired_h)?;
-            current_viewport_h = desired_h;
-        }
-
-        if !state.pending_entries.is_empty() || !state.pending_raw_lines.is_empty() {
-            let mut out_lines: Vec<Line<'static>> = std::mem::take(&mut state.pending_raw_lines);
-            let drained: Vec<TranscriptEntry> = std::mem::take(&mut state.pending_entries);
-            for entry in &drained {
-                out_lines.extend(ui::format_entry_lines(entry, state.show_reasoning, state.tick));
-            }
-            flush_lines_to_scrollback(terminal, &mut viewport_y, current_viewport_h, out_lines)?;
-        }
-
         terminal
             .draw(|f| ui::render(f, &mut state))
             .map_err(|e| format!("终端渲染失败: {e}"))?;
@@ -130,30 +89,26 @@ pub async fn run(
             maybe_ev = term_events.next() => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                        match handle_key(key, &mut state, &client).await {
-                            KeyAction::None => {}
-                            KeyAction::StartStream(rx) => stream_rx = Some(rx),
-                            KeyAction::ClearTerminal => {
-                                let mut out = stdout();
-                                let _ = execute!(out, MoveTo(0, 0), TermClear(ClearType::All));
-                                viewport_y = 0;
-                                reanchor_viewport(terminal, viewport_y, current_viewport_h)?;
+                        if let Some(rx) = handle_key(key, &mut state, &client).await {
+                            stream_rx = Some(rx);
+                        }
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => {
+                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
                             }
+                            MouseEventKind::ScrollDown => {
+                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+                            }
+                            _ => {}
                         }
                     }
                     Some(Ok(Event::Paste(text))) => {
                         handle_paste(&text, &mut state);
                     }
-                    Some(Ok(Event::Resize(w, h))) => {
-                        last_term_size = (w, h);
-                        handle_resize(
-                            terminal,
-                            &mut viewport_y,
-                            &mut current_viewport_h,
-                            w,
-                            h,
-                            want_expanded,
-                        )?;
+                    Some(Ok(Event::Resize(_, _))) => {
+                        let _ = terminal.clear();
                     }
                     Some(Err(_)) | None => break,
                     _ => {}
@@ -176,28 +131,12 @@ pub async fn run(
                     None => {
                         stream_rx = None;
                         state.active_stream = None;
-                        if let Some(live) = state.live_assistant.take() {
-                            state.push_entry(live);
-                        }
                     }
                 }
             }
             _ = tick_interval.tick() => {
                 if state.is_streaming() {
                     state.tick = state.tick.wrapping_add(1);
-                }
-                if let Ok(sz) = crossterm::terminal::size() {
-                    if sz != last_term_size {
-                        last_term_size = sz;
-                        handle_resize(
-                            terminal,
-                            &mut viewport_y,
-                            &mut current_viewport_h,
-                            sz.0,
-                            sz.1,
-                            want_expanded,
-                        )?;
-                    }
                 }
             }
             _ = health_interval.tick() => {
@@ -208,173 +147,6 @@ pub async fn run(
         }
     }
     Ok(())
-}
-
-fn map_color(c: RtColor) -> Option<CtColor> {
-    match c {
-        RtColor::Rgb(r, g, b) => Some(CtColor::Rgb { r, g, b }),
-        RtColor::DarkGray => Some(CtColor::DarkGrey),
-        RtColor::Reset => Some(CtColor::Reset),
-        _ => None,
-    }
-}
-
-fn line_visual_rows(line: &Line<'_>, width: usize) -> usize {
-    if width == 0 {
-        return 1;
-    }
-    let mut rows = 1usize;
-    let mut col = 0usize;
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            let w = ch.width().unwrap_or(0);
-            if col + w > width && col > 0 {
-                rows += 1;
-                col = w;
-            } else {
-                col += w;
-            }
-        }
-    }
-    rows
-}
-
-fn handle_resize(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    viewport_y: &mut u16,
-    current_viewport_h: &mut u16,
-    w: u16,
-    h: u16,
-    expanded: bool,
-) -> Result<(), String> {
-    let w = w.max(1);
-    let h = h.max(1);
-    let inline_h = crate::inline_viewport_height_for(h, expanded).min(h);
-    let new_y = (*viewport_y).min(h.saturating_sub(inline_h));
-    let clear_from = (*viewport_y).min(new_y).min(h.saturating_sub(1));
-    let mut out = stdout();
-    let _ = execute!(
-        out,
-        MoveTo(0, clear_from),
-        TermClear(ClearType::FromCursorDown)
-    );
-    let _ = out.flush();
-    *current_viewport_h = inline_h;
-    *viewport_y = new_y;
-    *terminal = Terminal::with_options(
-        CrosstermBackend::new(stdout()),
-        TerminalOptions {
-            viewport: Viewport::Fixed(Rect::new(0, *viewport_y, w, inline_h)),
-        },
-    )
-    .map_err(|e| format!("调整视口失败: {e}"))?;
-    let _ = terminal.clear();
-    Ok(())
-}
-
-fn reanchor_viewport(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    top_y: u16,
-    height: u16,
-) -> Result<(), String> {
-    let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let clamped_h = height.min(term_h.max(1));
-    let clamped_y = top_y.min(term_h.saturating_sub(clamped_h));
-    *terminal = Terminal::with_options(
-        CrosstermBackend::new(stdout()),
-        TerminalOptions {
-            viewport: Viewport::Fixed(Rect::new(0, clamped_y, term_w, clamped_h)),
-        },
-    )
-    .map_err(|e| format!("重建内联视口失败: {e}"))?;
-    Ok(())
-}
-
-fn resize_inline_viewport(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    viewport_y: &mut u16,
-    new_height: u16,
-) -> Result<(), String> {
-    let (_, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let mut out = stdout();
-    let _ = execute!(
-        out,
-        MoveTo(0, *viewport_y),
-        TermClear(ClearType::FromCursorDown)
-    );
-    if *viewport_y + new_height > term_h {
-        let extra = (*viewport_y + new_height).saturating_sub(term_h);
-        let _ = execute!(out, ScrollUp(extra));
-        *viewport_y = term_h.saturating_sub(new_height);
-    }
-    let _ = out.flush();
-    reanchor_viewport(terminal, *viewport_y, new_height)
-}
-
-/// Write styled lines directly to stdout as native UTF-8 + ANSI text, using
-/// `ScrollUp` whenever the viewport would overflow so scrollback always moves up
-/// cleanly and newly printed user/AI lines are never overwritten.
-fn flush_lines_to_scrollback(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    viewport_y: &mut u16,
-    height: u16,
-    lines: Vec<Line<'static>>,
-) -> Result<(), String> {
-    if lines.is_empty() {
-        return Ok(());
-    }
-    let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-    let width = term_w.max(1) as usize;
-
-    let mut out = stdout();
-    execute!(
-        out,
-        MoveTo(0, *viewport_y),
-        TermClear(ClearType::FromCursorDown)
-    )
-    .map_err(|e| format!("清理视口失败: {e}"))?;
-
-    let mut cur_y = *viewport_y as usize;
-    let last_row = term_h.saturating_sub(1) as usize;
-    for line in &lines {
-        let rows = line_visual_rows(line, width);
-        for span in &line.spans {
-            if let Some(fg) = span.style.fg.and_then(map_color) {
-                let _ = execute!(out, SetForegroundColor(fg));
-            }
-            if span.style.add_modifier.contains(Modifier::BOLD) {
-                let _ = execute!(out, SetAttribute(Attribute::Bold));
-            }
-            if span.style.add_modifier.contains(Modifier::ITALIC) {
-                let _ = execute!(out, SetAttribute(Attribute::Italic));
-            }
-            let _ = execute!(out, Print(&span.content), ResetColor);
-        }
-        let _ = out.write_all(b"\r\n");
-        // Printing a line of `rows` visual rows + `\r\n` advances cur_y by `rows`,
-        // automatically scrolling the terminal if it passes `last_row`.
-        cur_y = (cur_y + rows).min(last_row);
-    }
-
-    let after_y = cur_y as u16;
-    if after_y + height <= term_h {
-        *viewport_y = after_y;
-    } else {
-        // Scroll the entire screen upward so the newly printed lines stay visible
-        // above the inline viewport instead of being overwritten.
-        let extra = (after_y + height).saturating_sub(term_h);
-        let _ = execute!(out, ScrollUp(extra));
-        *viewport_y = term_h.saturating_sub(height);
-    }
-    let _ = out.flush();
-
-    reanchor_viewport(terminal, *viewport_y, height)
-}
-
-enum KeyAction {
-    None,
-    StartStream(mpsc::UnboundedReceiver<StreamMessage>),
-    ClearTerminal,
 }
 
 async fn refresh_status(client: &ApiClient, state: &mut AppState) {
@@ -401,7 +173,11 @@ fn handle_paste(text: &str, state: &mut AppState) {
     }
 }
 
-async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> KeyAction {
+async fn handle_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &ApiClient,
+) -> Option<mpsc::UnboundedReceiver<StreamMessage>> {
     state.status_hint.clear();
 
     // Global Ctrl+C: cancel active stream first; double Ctrl+C when idle quits.
@@ -409,13 +185,13 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
         if let Some(ref active) = state.active_stream {
             active.cancel.notify_waiters();
             state.status_hint = "正在停止生成…".into();
-            return KeyAction::None;
+            return None;
         }
         if state.picker.is_some() || state.wizard.is_some() || state.cmd_bar.is_some() {
             state.picker = None;
             state.wizard = None;
             state.cmd_bar = None;
-            return KeyAction::None;
+            return None;
         }
         let now = Instant::now();
         if state
@@ -425,19 +201,19 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
             state.should_quit = true;
         } else {
             state.last_ctrl_c = Some(now);
-            state.status_hint = "再按一次 Ctrl+C 退出（或输入 /exit）".into();
+            state.status_hint = "再按一次 Ctrl+C 退出".into();
         }
-        return KeyAction::None;
+        return None;
     }
 
     if state.wizard.is_some() {
         handle_wizard_key(key, state, client).await;
-        return KeyAction::None;
+        return None;
     }
 
     if state.picker.is_some() {
         handle_picker_key(key, state, client).await;
-        return KeyAction::None;
+        return None;
     }
 
     if state.cmd_bar.is_some() {
@@ -447,15 +223,46 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
         state.show_reasoning = !state.show_reasoning;
         state.status_hint = if state.show_reasoning {
-            "思考过程: 默认展开".into()
+            "思考过程: 展开".into()
         } else {
-            "思考过程: 默认折叠".into()
+            "思考过程: 折叠".into()
         };
-        return KeyAction::None;
+        return None;
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
-        return KeyAction::ClearTerminal;
+        state.transcript.clear();
+        state.scroll_from_bottom = 0;
+        return None;
+    }
+
+    // Transcript scrolling (PgUp/PgDn everywhere; Ctrl+U/Ctrl+D in Vim Normal mode)
+    match key.code {
+        KeyCode::PageUp => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
+            return None;
+        }
+        KeyCode::PageDown => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
+            return None;
+        }
+        KeyCode::Char('u')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && state.composer.vim_enabled
+                && state.composer.vim.is_normal_mode() =>
+        {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(12);
+            return None;
+        }
+        KeyCode::Char('d')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && state.composer.vim_enabled
+                && state.composer.vim.is_normal_mode() =>
+        {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(12);
+            return None;
+        }
+        _ => {}
     }
 
     // Vim mode (powered by `modalkit`): composer is pure chat, `:` opens bottom Ex command bar.
@@ -464,12 +271,11 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
             if let Some(ref active) = state.active_stream {
                 active.cancel.notify_waiters();
                 state.status_hint = "正在停止生成…".into();
-                return KeyAction::None;
+                return None;
             }
             state.composer.vim.force_normal();
-            return KeyAction::None;
+            return None;
         }
-        // Multiline newline shortcuts (Shift+Enter / Alt+Enter / Ctrl+Enter / Ctrl+J / LF)
         if (key.code == KeyCode::Enter
             && key.modifiers.intersects(
                 KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
@@ -478,43 +284,38 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
             || (key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             state.composer.vim.insert_newline();
-            return KeyAction::None;
+            return None;
         }
-        // Plain Enter submits chat message directly (composer is purely for chat in Vim mode).
         if key.code == KeyCode::Enter {
             let current = state.composer.display_text();
             if state.composer.vim.is_insert_mode() && current.ends_with('\\') {
-                // Trailing `\` + Enter fallback newline
                 let _ = state
                     .composer
                     .vim
                     .handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
                 state.composer.vim.insert_newline();
-                return KeyAction::None;
+                return None;
             }
             if state.is_streaming() {
                 state.status_hint = "当前正在生成，按 Esc 可停止".into();
-                return KeyAction::None;
+                return None;
             }
             let raw = state.composer.clear();
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return KeyAction::None;
+                return None;
             }
             state.composer.push_history(trimmed.to_string());
-            return start_chat_turn(trimmed.to_string(), state, client)
-                .await
-                .map(KeyAction::StartStream)
-                .unwrap_or(KeyAction::None);
+            return start_chat_turn(trimmed.to_string(), state, client).await;
         }
 
-        // Delegate all Vim motions, operators, visual selections, undo/redo, registers to modalkit.
         if state.composer.vim.handle_key(key) == VimOutcome::OpenCommandBar {
             state.cmd_bar = Some(CommandBar::default());
         }
-        return KeyAction::None;
+        return None;
     }
 
+    // Standard mode (Vim disabled)
     if key.code == KeyCode::Esc {
         if let Some(ref active) = state.active_stream {
             active.cancel.notify_waiters();
@@ -522,10 +323,10 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
         } else if !state.composer.is_empty() {
             state.composer.clear();
         }
-        return KeyAction::None;
+        return None;
     }
 
-    // fzf-tab style slash completion when composer starts with `/` (standard mode)
+    // fzf-tab style slash completion when composer starts with `/`
     if let Some(prefix) = state.composer.slash_prefix().map(str::to_string) {
         let matches = match_commands(&prefix);
         if !matches.is_empty() {
@@ -536,7 +337,7 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
                     } else {
                         state.slash_selected - 1
                     };
-                    return KeyAction::None;
+                    return None;
                 }
                 KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.slash_selected = if state.slash_selected == 0 {
@@ -544,21 +345,21 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
                     } else {
                         state.slash_selected - 1
                     };
-                    return KeyAction::None;
+                    return None;
                 }
                 KeyCode::Down | KeyCode::Tab => {
                     state.slash_selected = (state.slash_selected + 1) % matches.len();
-                    return KeyAction::None;
+                    return None;
                 }
                 KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.slash_selected = (state.slash_selected + 1) % matches.len();
-                    return KeyAction::None;
+                    return None;
                 }
                 KeyCode::Char(' ') | KeyCode::Right => {
                     let chosen = matches[state.slash_selected.min(matches.len() - 1)];
                     state.composer.set_text(format!("{} ", chosen.name));
                     state.slash_selected = 0;
-                    return KeyAction::None;
+                    return None;
                 }
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                     let chosen = matches[state.slash_selected.min(matches.len() - 1)];
@@ -566,14 +367,12 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
                     let raw = chosen.name.to_string();
                     state.slash_selected = 0;
                     state.composer.push_history(raw.clone());
-                    return match execute_slash_command(&raw, state, client).await {
-                        CommandEffect::None => KeyAction::None,
-                        CommandEffect::ClearTerminal => KeyAction::ClearTerminal,
-                        CommandEffect::SendQuery(q) => start_chat_turn(q, state, client)
-                            .await
-                            .map(KeyAction::StartStream)
-                            .unwrap_or(KeyAction::None),
-                    };
+                    if let CommandEffect::SendQuery(q) =
+                        execute_slash_command(&raw, state, client).await
+                    {
+                        return start_chat_turn(q, state, client).await;
+                    }
+                    return None;
                 }
                 _ => {}
             }
@@ -595,37 +394,30 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
             state.composer.insert_char('\n');
         }
         KeyCode::Enter => {
-            // Trailing `\` + Enter inserts a newline (universal fallback for terminals
-            // that do not support Kitty keyboard enhancement / Shift+Enter).
             if state.composer.text[..state.composer.cursor].ends_with('\\') {
                 state.composer.backspace();
                 state.composer.insert_char('\n');
-                return KeyAction::None;
+                return None;
             }
             if state.is_streaming() {
                 state.status_hint = "当前正在生成，按 Esc 可停止".into();
-                return KeyAction::None;
+                return None;
             }
             let raw = state.composer.clear();
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return KeyAction::None;
+                return None;
             }
             state.composer.push_history(trimmed.to_string());
             if trimmed.starts_with('/') {
-                return match execute_slash_command(trimmed, state, client).await {
-                    CommandEffect::None => KeyAction::None,
-                    CommandEffect::ClearTerminal => KeyAction::ClearTerminal,
-                    CommandEffect::SendQuery(q) => start_chat_turn(q, state, client)
-                        .await
-                        .map(KeyAction::StartStream)
-                        .unwrap_or(KeyAction::None),
-                };
+                if let CommandEffect::SendQuery(q) =
+                    execute_slash_command(trimmed, state, client).await
+                {
+                    return start_chat_turn(q, state, client).await;
+                }
+                return None;
             }
-            return start_chat_turn(trimmed.to_string(), state, client)
-                .await
-                .map(KeyAction::StartStream)
-                .unwrap_or(KeyAction::None);
+            return start_chat_turn(trimmed.to_string(), state, client).await;
         }
         KeyCode::Backspace => {
             state.composer.backspace();
@@ -647,18 +439,15 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
         }
         _ => {}
     }
-    KeyAction::None
+    None
 }
 
-/// Handle input while the bottom Ex command bar (`:...`) is active.
 async fn handle_cmd_bar_key(
     key: KeyEvent,
     state: &mut AppState,
     client: &ApiClient,
-) -> KeyAction {
-    let Some(mut bar) = state.cmd_bar.take() else {
-        return KeyAction::None;
-    };
+) -> Option<mpsc::UnboundedReceiver<StreamMessage>> {
+    let mut bar = state.cmd_bar.take()?;
     let matches = if !bar.input.contains(' ') {
         match_commands(&bar.input)
     } else {
@@ -666,19 +455,15 @@ async fn handle_cmd_bar_key(
     };
 
     match key.code {
-        KeyCode::Esc => {
-            // Cancel command bar and return to Normal mode.
-            return KeyAction::None;
-        }
+        KeyCode::Esc => None,
         KeyCode::Backspace => {
             if bar.input.is_empty() {
-                // Native Vim behavior: Backspace on empty `:` closes command bar.
-                return KeyAction::None;
+                return None;
             }
             bar.input.pop();
             bar.selected = 0;
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         KeyCode::Up | KeyCode::BackTab if !matches.is_empty() => {
             bar.selected = if bar.selected == 0 {
@@ -687,7 +472,7 @@ async fn handle_cmd_bar_key(
                 bar.selected - 1
             };
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         KeyCode::Char('p')
             if key.modifiers.contains(KeyModifiers::CONTROL) && !matches.is_empty() =>
@@ -698,19 +483,19 @@ async fn handle_cmd_bar_key(
                 bar.selected - 1
             };
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         KeyCode::Down | KeyCode::Tab if !matches.is_empty() => {
             bar.selected = (bar.selected + 1) % matches.len();
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         KeyCode::Char('n')
             if key.modifiers.contains(KeyModifiers::CONTROL) && !matches.is_empty() =>
         {
             bar.selected = (bar.selected + 1) % matches.len();
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         KeyCode::Char(' ') | KeyCode::Right
             if !bar.input.contains(' ') && !matches.is_empty() =>
@@ -719,12 +504,12 @@ async fn handle_cmd_bar_key(
             bar.input = format!("{} ", chosen.name.trim_start_matches('/'));
             bar.selected = 0;
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         KeyCode::Enter => {
             let trimmed = bar.input.trim().to_string();
             if trimmed.is_empty() {
-                return KeyAction::None;
+                return None;
             }
             let to_run = if !trimmed.contains(' ') && !matches.is_empty() {
                 let chosen = matches[bar.selected.min(matches.len() - 1)];
@@ -732,26 +517,24 @@ async fn handle_cmd_bar_key(
             } else {
                 format!(":{trimmed}")
             };
-            return match execute_slash_command(&to_run, state, client).await {
-                CommandEffect::None => KeyAction::None,
-                CommandEffect::ClearTerminal => KeyAction::ClearTerminal,
-                CommandEffect::SendQuery(q) => start_chat_turn(q, state, client)
-                    .await
-                    .map(KeyAction::StartStream)
-                    .unwrap_or(KeyAction::None),
-            };
+            if let CommandEffect::SendQuery(q) =
+                execute_slash_command(&to_run, state, client).await
+            {
+                return start_chat_turn(q, state, client).await;
+            }
+            None
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             bar.input.push(c);
             bar.selected = 0;
             state.cmd_bar = Some(bar);
-            return KeyAction::None;
+            None
         }
         _ => {
             state.cmd_bar = Some(bar);
+            None
         }
     }
-    KeyAction::None
 }
 
 async fn handle_picker_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) {
@@ -777,6 +560,7 @@ async fn handle_picker_key(key: KeyEvent, state: &mut AppState, client: &ApiClie
                     if state.conversation_id.as_deref() == Some(opt.id.as_str()) {
                         state.conversation_id = None;
                         state.conversation_title = None;
+                        state.transcript.clear();
                     }
                     picker.options.retain(|o| o.id != opt.id);
                     picker.selected = picker.selected.min(picker.filtered().len().saturating_sub(1));
@@ -852,6 +636,7 @@ async fn start_chat_turn(
     client: &ApiClient,
 ) -> Option<mpsc::UnboundedReceiver<StreamMessage>> {
     state.last_user_query = Some(query.clone());
+    state.scroll_from_bottom = 0;
 
     let conv_id = match state.conversation_id.clone() {
         Some(id) => Some(id),
@@ -880,11 +665,11 @@ async fn start_chat_turn(
             .ok();
     }
 
-    // Immediately commit user prompt to native scrollback.
     state.push_entry(TranscriptEntry::User {
         content: query.clone(),
     });
-    state.live_assistant = Some(TranscriptEntry::Assistant {
+    let entry_idx = state.transcript.len();
+    state.push_entry(TranscriptEntry::Assistant {
         content: String::new(),
         reasoning: String::new(),
         plan: None,
@@ -903,50 +688,10 @@ async fn start_chat_turn(
         cancel,
         conv_id,
         asst_seq,
+        entry_idx,
         started_at: Instant::now(),
-        partial_line: String::new(),
-        code_hl: None,
-        started_output: false,
     });
     Some(rx)
-}
-
-fn flush_final_stream_lines(
-    active: Option<&mut ActiveStream>,
-    state: &mut AppState,
-    content: &str,
-    reasoning: &str,
-    meta: &ResponseMeta,
-    status: &MessageStatus,
-) {
-    let mut started = false;
-    if let Some(a) = active {
-        started = a.started_output;
-        if !a.partial_line.is_empty() {
-            let tail = std::mem::take(&mut a.partial_line);
-            if let Some(line) = ui::format_markdown_line(&tail, &mut a.code_hl) {
-                state.pending_raw_lines.push(line);
-            }
-            started = true;
-        }
-    }
-    // If the response arrived as a single `result` event without `token` deltas (e.g. cache hit),
-    // emit the full Markdown content now.
-    if !started && !content.is_empty() {
-        state.pending_raw_lines.push(Line::default());
-        let mut code_hl: Option<crate::highlight::CodeHighlighter> = None;
-        for l in content.lines() {
-            if let Some(line) = ui::format_markdown_line(l, &mut code_hl) {
-                state.pending_raw_lines.push(line);
-            }
-        }
-    }
-    state.pending_raw_lines.extend(ui::format_assistant_footer(
-        reasoning,
-        meta,
-        status,
-        state.show_reasoning,
-    ));
 }
 
 async fn handle_stream_message(
@@ -954,40 +699,33 @@ async fn handle_stream_message(
     state: &mut AppState,
     client: &ApiClient,
 ) -> bool {
+    let Some(entry_idx) = state.active_stream.as_ref().map(|a| a.entry_idx) else {
+        return true;
+    };
     match msg {
         StreamMessage::Event(ev) => {
-            apply_sse_event(ev, state);
+            apply_sse_event(ev, state, entry_idx);
             false
         }
         StreamMessage::Error(err) => {
-            let mut active = state.active_stream.take();
+            let active = state.active_stream.take();
             if let Some(TranscriptEntry::Assistant {
-                mut content,
-                reasoning,
-                meta,
-                ..
-            }) = state.live_assistant.take()
+                content, status, ..
+            }) = state.transcript.get_mut(entry_idx)
             {
                 if content.is_empty() {
-                    content = format!("请求失败: {err}");
+                    *content = format!("请求失败: {err}");
                 } else {
                     content.push_str(&format!("\n\n> 错误: {err}"));
                 }
-                flush_final_stream_lines(
-                    active.as_mut(),
-                    state,
-                    &content,
-                    &reasoning,
-                    &meta,
-                    &MessageStatus::Error,
-                );
+                *status = MessageStatus::Error;
                 if let Some(a) = active {
                     if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
                         let _ = client
                             .update_message(
                                 &cid,
                                 seq,
-                                &content,
+                                content,
                                 json!({ "status": "done", "error": true }),
                             )
                             .await;
@@ -997,22 +735,12 @@ async fn handle_stream_message(
             true
         }
         StreamMessage::Aborted => {
-            let mut active = state.active_stream.take();
+            let active = state.active_stream.take();
             if let Some(TranscriptEntry::Assistant {
-                content,
-                reasoning,
-                meta,
-                ..
-            }) = state.live_assistant.take()
+                content, status, ..
+            }) = state.transcript.get_mut(entry_idx)
             {
-                flush_final_stream_lines(
-                    active.as_mut(),
-                    state,
-                    &content,
-                    &reasoning,
-                    &meta,
-                    &MessageStatus::Interrupted,
-                );
+                *status = MessageStatus::Interrupted;
                 if let Some(a) = active {
                     if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
                         let saved = if content.is_empty() {
@@ -1030,7 +758,7 @@ async fn handle_stream_message(
             true
         }
         StreamMessage::Finished => {
-            let mut active = state.active_stream.take();
+            let active = state.active_stream.take();
             let elapsed = active
                 .as_ref()
                 .map(|a| a.started_at.elapsed().as_secs_f64())
@@ -1038,25 +766,17 @@ async fn handle_stream_message(
             if let Some(TranscriptEntry::Assistant {
                 content,
                 reasoning,
-                mut meta,
-                mut status,
+                meta,
+                status,
                 ..
-            }) = state.live_assistant.take()
+            }) = state.transcript.get_mut(entry_idx)
             {
-                if status == MessageStatus::Streaming {
-                    status = MessageStatus::Done;
+                if *status == MessageStatus::Streaming {
+                    *status = MessageStatus::Done;
                 }
                 if meta.duration <= 0.0 {
                     meta.duration = elapsed;
                 }
-                flush_final_stream_lines(
-                    active.as_mut(),
-                    state,
-                    &content,
-                    &reasoning,
-                    &meta,
-                    &status,
-                );
                 if let Some(a) = active {
                     if let (Some(cid), Some(seq)) = (a.conv_id, a.asst_seq) {
                         let persist_meta = json!({
@@ -1071,7 +791,11 @@ async fn handle_stream_message(
                             "cache_sim": meta.cache_sim,
                             "reasoning": if reasoning.is_empty() { Value::Null } else { Value::String(reasoning.clone()) },
                         });
-                        let final_text = if content.is_empty() { "(无返回)" } else { content.as_str() };
+                        let final_text = if content.is_empty() {
+                            "(无返回)"
+                        } else {
+                            content.as_str()
+                        };
                         let _ = client
                             .update_message(&cid, seq, final_text, persist_meta)
                             .await;
@@ -1083,14 +807,14 @@ async fn handle_stream_message(
     }
 }
 
-fn apply_sse_event(ev: SseEvent, state: &mut AppState) {
+fn apply_sse_event(ev: SseEvent, state: &mut AppState, entry_idx: usize) {
     let Some(TranscriptEntry::Assistant {
         content,
         reasoning,
         plan,
         meta,
         status,
-    }) = state.live_assistant.as_mut()
+    }) = state.transcript.get_mut(entry_idx)
     else {
         return;
     };
@@ -1164,22 +888,6 @@ fn apply_sse_event(ev: SseEvent, state: &mut AppState) {
         "token" => {
             if let Some(delta) = d.get("delta").and_then(Value::as_str) {
                 content.push_str(delta);
-                if let Some(ref mut active) = state.active_stream {
-                    if !active.started_output {
-                        active.started_output = true;
-                        state.pending_raw_lines.push(Line::default());
-                    }
-                    active.partial_line.push_str(delta);
-                    while let Some(nl) = active.partial_line.find('\n') {
-                        let completed = active.partial_line[..nl].trim_end_matches('\r').to_string();
-                        active.partial_line.drain(..=nl);
-                        if let Some(line) =
-                            ui::format_markdown_line(&completed, &mut active.code_hl)
-                        {
-                            state.pending_raw_lines.push(line);
-                        }
-                    }
-                }
             }
             if let Some(model) = d.get("model").and_then(Value::as_str) {
                 if !model.is_empty() {

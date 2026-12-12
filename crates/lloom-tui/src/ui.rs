@@ -1,11 +1,11 @@
-//! Codex / Antigravity style inline ratatui rendering (no fullscreen, no top header bar).
+//! Fullscreen ratatui UI (no top header bar, iamb-style bottom Ex command bar, fzf-tab popup).
 
 use crate::commands::{match_commands_with_indices, CommandMatch};
 use crate::state::{AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -47,42 +47,117 @@ pub fn palette() -> Palette {
     }
 }
 
-/// One-time startup banner printed into native terminal scrollback.
-pub fn welcome_lines(state: &AppState) -> Vec<Line<'static>> {
+pub fn render(frame: &mut Frame, state: &mut AppState) {
     let pal = palette();
-    let conn = if state.connected {
-        Span::styled(
-            format!("● connected ({} models)", state.model_count),
-            Style::default().fg(pal.success),
-        )
+    let area = frame.area();
+
+    let composer_text = state.composer.display_text();
+    let composer_lines = composer_text.split('\n').count().clamp(1, 6) as u16;
+    let composer_height = composer_lines + 2;
+    let status_height: u16 = 1;
+
+    let (cmd_matches, cmd_selected, cmd_sigil) = if state.picker.is_some() || state.wizard.is_some()
+    {
+        (Vec::new(), 0, '/')
+    } else if let Some(ref bar) = state.cmd_bar {
+        if !bar.input.contains(' ') {
+            (match_commands_with_indices(&bar.input), bar.selected, ':')
+        } else {
+            (Vec::new(), 0, ':')
+        }
+    } else if let Some(prefix) = state.composer.slash_prefix() {
+        (match_commands_with_indices(prefix), state.slash_selected, '/')
     } else {
-        Span::styled("○ offline", Style::default().fg(pal.error))
+        (Vec::new(), 0, '/')
     };
-    vec![Line::from(vec![
-        Span::styled(
-            "◆ LLooM ",
-            Style::default()
-                .fg(pal.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{}  ", state.server_url),
-            Style::default().fg(pal.muted),
-        ),
-        conn,
-    ])]
+
+    let popup_height: u16 = if cmd_matches.is_empty() {
+        0
+    } else {
+        (cmd_matches.len().min(8) as u16) + 2
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(3),                  // Fullscreen transcript (no top header bar)
+            Constraint::Length(popup_height),    // fzf-tab command popup
+            Constraint::Length(composer_height), // Multi-line chat composer
+            Constraint::Length(status_height),   // Bottom status / Ex command bar (:)
+        ])
+        .split(area);
+
+    render_transcript(frame, chunks[0], state, &pal);
+    if popup_height > 0 {
+        render_command_popup(frame, chunks[1], &cmd_matches, cmd_selected, cmd_sigil, &pal);
+    }
+    render_composer(frame, chunks[2], state, &composer_text, &pal);
+    render_footer(frame, chunks[3], state, &pal);
+
+    if let Some(ref picker) = state.picker {
+        render_picker_modal(frame, area, picker, &pal);
+    } else if let Some(ref wizard) = state.wizard {
+        render_wizard_modal(frame, area, wizard, &pal);
+    }
 }
 
-/// Format a completed `TranscriptEntry` into styled lines for native scrollback (`insert_before`).
-pub fn format_entry_lines(
-    entry: &TranscriptEntry,
-    show_reasoning: bool,
-    tick: u64,
-) -> Vec<Line<'static>> {
-    let pal = palette();
-    let spin = SPINNER[(tick as usize) % SPINNER.len()];
+fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let mut lines: Vec<Line<'static>> = Vec::new();
 
+    if state.transcript.is_empty() {
+        let conn = if state.connected {
+            Span::styled(
+                format!("● connected ({} models)", state.model_count),
+                Style::default().fg(pal.success),
+            )
+        } else {
+            Span::styled("○ offline", Style::default().fg(pal.error))
+        };
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  ◆ LLooM ",
+                Style::default()
+                    .fg(pal.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}  ", state.server_url),
+                Style::default().fg(pal.muted),
+            ),
+            conn,
+        ]));
+    } else {
+        for entry in &state.transcript {
+            format_entry_lines(entry, state.show_reasoning, spin, pal, &mut lines);
+        }
+    }
+
+    let inner_width = area.width.saturating_sub(1).max(1) as usize;
+    let total_visual_lines: usize = lines
+        .iter()
+        .map(|l| {
+            let w: usize = l.spans.iter().map(|s| s.content.width()).sum();
+            w.div_ceil(inner_width).max(1)
+        })
+        .sum();
+    let max_scroll = total_visual_lines.saturating_sub(area.height as usize);
+    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom as usize) as u16;
+
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(paragraph, area);
+}
+
+fn format_entry_lines(
+    entry: &TranscriptEntry,
+    show_reasoning: bool,
+    spin: &str,
+    pal: &Palette,
+    lines: &mut Vec<Line<'static>>,
+) {
     match entry {
         TranscriptEntry::User { content } => {
             lines.push(Line::default());
@@ -157,7 +232,7 @@ pub fn format_entry_lines(
             if !reasoning.is_empty() {
                 if show_reasoning {
                     lines.push(Line::from(Span::styled(
-                        "  ▾ 思考过程",
+                        "  ▾ 思考过程（Ctrl+O 折叠）",
                         Style::default().fg(pal.muted),
                     )));
                     for r in reasoning.lines() {
@@ -171,7 +246,7 @@ pub fn format_entry_lines(
                 } else {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "  ▸ 思考过程（{} 字 · Ctrl+O 切换默认展开）",
+                            "  ▸ 思考过程（{} 字 · Ctrl+O 展开）",
                             reasoning.chars().count()
                         ),
                         Style::default().fg(pal.muted),
@@ -185,7 +260,7 @@ pub fn format_entry_lines(
                     Style::default().fg(pal.warn),
                 )));
             } else {
-                render_markdown_lines(content, &mut lines, &pal);
+                render_markdown_lines(content, lines, pal);
             }
 
             let mut badges: Vec<String> = Vec::new();
@@ -209,7 +284,7 @@ pub fn format_entry_lines(
                 }
             }
             match status {
-                MessageStatus::Streaming => {
+                MessageStatus::Streaming if !content.is_empty() => {
                     lines.push(Line::from(Span::styled(
                         format!("  {spin} streaming… (Esc 停止)"),
                         Style::default().fg(pal.warn),
@@ -233,7 +308,7 @@ pub fn format_entry_lines(
                         Style::default().fg(pal.muted),
                     )));
                 }
-                MessageStatus::Done => {}
+                _ => {}
             }
         }
         TranscriptEntry::System {
@@ -261,221 +336,149 @@ pub fn format_entry_lines(
             }
         }
     }
-    lines
 }
 
-/// Render only the compact inline bottom viewport (no fullscreen, no top bar).
-pub fn render(frame: &mut Frame, state: &mut AppState) {
-    let pal = palette();
-    let area = frame.area();
-
-    // If a picker or wizard is open, render it directly inside the inline viewport.
-    if let Some(ref picker) = state.picker {
-        render_picker_inline(frame, area, picker, &pal);
-        return;
-    }
-    if let Some(ref wizard) = state.wizard {
-        render_wizard_inline(frame, area, wizard, &pal);
-        return;
-    }
-
-    let composer_text = state.composer.display_text();
-    let composer_lines = composer_text.split('\n').count().clamp(1, 5) as u16;
-    let composer_height = composer_lines + 2; // top + bottom border
-    let status_height: u16 = 1;
-    let available_above = area.height.saturating_sub(composer_height + status_height);
-
-    // Command completion popup: triggered by bottom `:` bar in Vim mode, or `/` in standard mode.
-    let (cmd_matches, cmd_selected, cmd_sigil) = if let Some(ref bar) = state.cmd_bar {
-        if !bar.input.contains(' ') {
-            (match_commands_with_indices(&bar.input), bar.selected, ':')
-        } else {
-            (Vec::new(), 0, ':')
+fn render_markdown_lines(content: &str, out: &mut Vec<Line<'static>>, pal: &Palette) {
+    let mut code_hl: Option<crate::highlight::CodeHighlighter> = None;
+    for raw in content.lines() {
+        let trimmed = raw.trim_start();
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            if code_hl.is_some() {
+                code_hl = None;
+            } else {
+                code_hl = Some(crate::highlight::CodeHighlighter::new(lang));
+            }
+            out.push(Line::default());
+            continue;
         }
-    } else if let Some(prefix) = state.composer.slash_prefix() {
-        (match_commands_with_indices(prefix), state.slash_selected, '/')
-    } else {
-        (Vec::new(), 0, '/')
-    };
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(available_above), // Dynamic area: command popup OR live stream line
-            Constraint::Length(composer_height), // Composer input
-            Constraint::Length(status_height),   // Bottom status / Ex command bar (:)
-        ])
-        .split(area);
-
-    if available_above > 0 {
-        if !cmd_matches.is_empty() {
-            render_command_popup(frame, chunks[0], &cmd_matches, cmd_selected, cmd_sigil, &pal);
-        } else if state.is_streaming() {
-            render_live_line(frame, chunks[0], state, &pal);
+        if let Some(hl) = code_hl.as_mut() {
+            out.push(hl.highlight_line(raw));
+            continue;
         }
-    }
-
-    render_composer(frame, chunks[1], state, &composer_text, &pal);
-    render_footer(frame, chunks[2], state, &pal);
-}
-
-fn render_live_line(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
-    let partial = state
-        .active_stream
-        .as_ref()
-        .map(|a| a.partial_line.as_str())
-        .unwrap_or("");
-    let line = if partial.is_empty() {
-        Line::from(Span::styled(
-            format!("  {spin} 正在生成… (Esc 停止)"),
-            Style::default().fg(pal.warn),
-        ))
-    } else {
-        Line::from(vec![
-            Span::styled(format!("  {spin} "), Style::default().fg(pal.warn)),
-            Span::styled(partial.to_string(), Style::default().fg(pal.text)),
-        ])
-    };
-    let row_area = Rect {
-        x: area.x,
-        y: area.y + area.height.saturating_sub(1),
-        width: area.width,
-        height: 1,
-    };
-    frame.render_widget(Paragraph::new(line), row_area);
-}
-
-/// Format a single streaming Markdown line into a styled `Line` while updating `code_hl`.
-/// Code blocks render as borderless `syntect`-highlighted code.
-pub fn format_markdown_line(
-    raw: &str,
-    code_hl: &mut Option<crate::highlight::CodeHighlighter>,
-) -> Option<Line<'static>> {
-    let pal = palette();
-    let trimmed = raw.trim_start();
-    if let Some(lang) = trimmed.strip_prefix("```") {
-        if code_hl.is_some() {
-            *code_hl = None;
-            return Some(Line::default());
-        } else {
-            *code_hl = Some(crate::highlight::CodeHighlighter::new(lang));
-            return Some(Line::default());
-        }
-    }
-    if let Some(hl) = code_hl.as_mut() {
-        return Some(hl.highlight_line(raw));
-    }
-    if let Some(heading) = trimmed.strip_prefix("### ") {
-        return Some(Line::from(Span::styled(
-            format!("  {heading}"),
-            Style::default()
-                .fg(pal.primary)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if let Some(heading) = trimmed
-        .strip_prefix("## ")
-        .or_else(|| trimmed.strip_prefix("# "))
-    {
-        return Some(Line::from(Span::styled(
-            format!("  {heading}"),
-            Style::default()
-                .fg(pal.accent)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if let Some(quote) = trimmed.strip_prefix("> ") {
-        return Some(Line::from(vec![
-            Span::styled("  ▎ ", Style::default().fg(pal.muted)),
-            Span::styled(
-                quote.to_string(),
+        if let Some(heading) = trimmed.strip_prefix("### ") {
+            out.push(Line::from(Span::styled(
+                format!("  {heading}"),
                 Style::default()
-                    .fg(pal.muted)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ]));
-    }
-    let mut spans = vec![Span::raw("  ".to_string())];
-    spans.extend(parse_inline_spans(raw, &pal));
-    Some(Line::from(spans))
-}
-
-/// Format the compact footer badge line emitted when a streamed assistant turn finishes.
-pub fn format_assistant_footer(
-    reasoning: &str,
-    meta: &crate::state::ResponseMeta,
-    status: &MessageStatus,
-    show_reasoning: bool,
-) -> Vec<Line<'static>> {
-    let pal = palette();
-    let mut lines = Vec::new();
-    if !reasoning.is_empty() {
-        if show_reasoning {
-            lines.push(Line::from(Span::styled(
-                "  ▾ 思考过程",
-                Style::default().fg(pal.muted),
+                    .fg(pal.primary)
+                    .add_modifier(Modifier::BOLD),
             )));
-            for r in reasoning.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("    │ {r}"),
+            continue;
+        }
+        if let Some(heading) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out.push(Line::from(Span::styled(
+                format!("  {heading}"),
+                Style::default()
+                    .fg(pal.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            out.push(Line::from(vec![
+                Span::styled("  ▎ ", Style::default().fg(pal.muted)),
+                Span::styled(
+                    quote.to_string(),
                     Style::default()
                         .fg(pal.muted)
                         .add_modifier(Modifier::ITALIC),
-                )));
-            }
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  ▸ 思考过程（{} 字 · Ctrl+O 切换默认展开）",
-                    reasoning.chars().count()
                 ),
-                Style::default().fg(pal.muted),
-            )));
+            ]));
+            continue;
+        }
+        let mut spans = vec![Span::raw("  ".to_string())];
+        spans.extend(parse_inline_spans(raw, pal));
+        out.push(Line::from(spans));
+    }
+}
+
+fn parse_inline_spans(line: &str, pal: &Palette) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        match (next_code, next_bold) {
+            (Some(ci), None) => {
+                if ci > 0 {
+                    spans.push(Span::styled(
+                        rest[..ci].to_string(),
+                        Style::default().fg(pal.text),
+                    ));
+                }
+                let after = &rest[ci + 1..];
+                if let Some(end) = after.find('`') {
+                    spans.push(Span::styled(
+                        after[..end].to_string(),
+                        Style::default().fg(pal.warn),
+                    ));
+                    rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::styled(
+                        rest[ci..].to_string(),
+                        Style::default().fg(pal.text),
+                    ));
+                    break;
+                }
+            }
+            (Some(ci), Some(bi)) if ci < bi => {
+                if ci > 0 {
+                    spans.push(Span::styled(
+                        rest[..ci].to_string(),
+                        Style::default().fg(pal.text),
+                    ));
+                }
+                let after = &rest[ci + 1..];
+                if let Some(end) = after.find('`') {
+                    spans.push(Span::styled(
+                        after[..end].to_string(),
+                        Style::default().fg(pal.warn),
+                    ));
+                    rest = &after[end + 1..];
+                } else {
+                    spans.push(Span::styled(
+                        rest[ci..].to_string(),
+                        Style::default().fg(pal.text),
+                    ));
+                    break;
+                }
+            }
+            (_, Some(bi)) => {
+                if bi > 0 {
+                    spans.push(Span::styled(
+                        rest[..bi].to_string(),
+                        Style::default().fg(pal.text),
+                    ));
+                }
+                let after = &rest[bi + 2..];
+                if let Some(end) = after.find("**") {
+                    spans.push(Span::styled(
+                        after[..end].to_string(),
+                        Style::default()
+                            .fg(pal.text)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    rest = &after[end + 2..];
+                } else {
+                    spans.push(Span::styled(
+                        rest[bi..].to_string(),
+                        Style::default().fg(pal.text),
+                    ));
+                    break;
+                }
+            }
+            (None, None) => {
+                spans.push(Span::styled(
+                    rest.to_string(),
+                    Style::default().fg(pal.text),
+                ));
+                break;
+            }
         }
     }
-    let mut badges: Vec<String> = Vec::new();
-    if !meta.model.is_empty() {
-        badges.push(meta.model.clone());
-    }
-    if meta.input_tokens > 0 || meta.output_tokens > 0 {
-        badges.push(format!("{}→{} tok", meta.input_tokens, meta.output_tokens));
-    }
-    if meta.cost > 0.0 {
-        badges.push(format!("${:.4}", meta.cost));
-    }
-    if meta.duration > 0.0 {
-        badges.push(format!("{:.1}s", meta.duration));
-    }
-    if meta.cache_hit {
-        if let Some(sim) = meta.cache_sim {
-            badges.push(format!("semantic-cache {sim:.2}"));
-        } else {
-            badges.push("cache".into());
-        }
-    }
-    match status {
-        MessageStatus::Interrupted => {
-            lines.push(Line::from(Span::styled(
-                "  [stopped] 已停止生成（部分内容已保存）",
-                Style::default().fg(pal.warn),
-            )));
-        }
-        MessageStatus::Error => {
-            lines.push(Line::from(Span::styled(
-                "  ✗ 生成失败",
-                Style::default().fg(pal.error),
-            )));
-        }
-        _ if !badges.is_empty() => {
-            lines.push(Line::from(Span::styled(
-                format!("  [{}]", badges.join(" · ")),
-                Style::default().fg(pal.muted),
-            )));
-        }
-        _ => {}
-    }
-    lines
+    spans
 }
 
 fn render_command_popup(
@@ -538,13 +541,6 @@ fn render_command_popup(
             Line::from(spans)
         })
         .collect();
-    let popup_h = (visible_count as u16) + 2;
-    let popup_area = Rect {
-        x: area.x,
-        y: area.y + area.height.saturating_sub(popup_h),
-        width: area.width,
-        height: popup_h,
-    };
     let block = Block::default()
         .title(format!(
             " {sigil} {}/{} (Tab/S-Tab 切换 · Space 补全 · Enter 执行) ",
@@ -554,7 +550,7 @@ fn render_command_popup(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pal.primary));
-    frame.render_widget(Paragraph::new(rows).block(block), popup_area);
+    frame.render_widget(Paragraph::new(rows).block(block), area);
 }
 
 fn render_composer(
@@ -621,8 +617,12 @@ fn render_composer(
     };
     frame.render_widget(Paragraph::new(display_lines), inner);
 
-    // Position cursor inside composer only when bottom Ex command bar is inactive.
-    if state.cmd_bar.is_none() && inner.width > 2 && inner.height > 0 {
+    if state.picker.is_none()
+        && state.wizard.is_none()
+        && state.cmd_bar.is_none()
+        && inner.width > 2
+        && inner.height > 0
+    {
         let (row, col_display_w) = if state.composer.vim_enabled {
             let (r, c_chars) = state.composer.vim.cursor_row_col();
             let line_str = composer_text.split('\n').nth(r).unwrap_or("");
@@ -646,7 +646,6 @@ fn render_composer(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
-    // When Ex command bar is active (iamb / Vim style), the bottom status line becomes `:...`.
     if let Some(ref bar) = state.cmd_bar {
         let line = Line::from(vec![
             Span::styled(
@@ -706,6 +705,12 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
                 Style::default().fg(pal.muted),
             ));
         }
+        if state.scroll_from_bottom > 0 {
+            spans.push(Span::styled(
+                format!(" · ↑{}", state.scroll_from_bottom),
+                Style::default().fg(pal.accent),
+            ));
+        }
         if !state.status_hint.is_empty() {
             spans.push(Span::styled(
                 format!(" · {}", state.status_hint),
@@ -716,9 +721,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
                 " · Esc 停止生成 · Ctrl+O 思考链",
                 Style::default().fg(pal.warn),
             ));
-        } else if state.composer.vim_enabled {
-            // Keep Vim footer minimal without redundant tutorial text.
-        } else {
+        } else if !state.composer.vim_enabled {
             spans.push(Span::styled(
                 " · / 指令 · Shift+Enter 换行 · Ctrl+C 退出",
                 Style::default().fg(pal.muted),
@@ -728,20 +731,23 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_picker_inline(frame: &mut Frame, area: Rect, picker: &PickerModal, pal: &Palette) {
+fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal, pal: &Palette) {
+    let popup = centered_rect(72, 62, area);
+    frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(format!(" {} ", picker.title))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pal.primary));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -762,9 +768,14 @@ fn render_picker_inline(frame: &mut Frame, area: Rect, picker: &PickerModal, pal
         ),
     ]);
     frame.render_widget(Paragraph::new(filter_line), chunks[0]);
+    frame.render_widget(
+        Paragraph::new("─".repeat(chunks[1].width as usize))
+            .style(Style::default().fg(pal.border)),
+        chunks[1],
+    );
 
     let filtered = picker.filtered();
-    let max_rows = chunks[1].height as usize;
+    let max_rows = chunks[2].height as usize;
     let sel = picker.selected.min(filtered.len().saturating_sub(1));
     let start = if sel >= max_rows && max_rows > 0 {
         sel + 1 - max_rows
@@ -812,14 +823,16 @@ fn render_picker_inline(frame: &mut Frame, area: Rect, picker: &PickerModal, pal
             })
             .collect()
     };
-    frame.render_widget(Paragraph::new(rows), chunks[1]);
+    frame.render_widget(Paragraph::new(rows), chunks[2]);
     frame.render_widget(
         Paragraph::new(picker.hint.clone()).style(Style::default().fg(pal.muted)),
-        chunks[2],
+        chunks[3],
     );
 }
 
-fn render_wizard_inline(frame: &mut Frame, area: Rect, wizard: &PromptWizard, pal: &Palette) {
+fn render_wizard_modal(frame: &mut Frame, area: Rect, wizard: &PromptWizard, pal: &Palette) {
+    let popup = centered_rect(70, 30, area);
+    frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(format!(
             " {} ({}/{}) ",
@@ -830,8 +843,8 @@ fn render_wizard_inline(frame: &mut Frame, area: Rect, wizard: &PromptWizard, pa
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pal.primary));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let Some(step) = wizard.current_step() else {
         return;
@@ -861,86 +874,21 @@ fn render_wizard_inline(frame: &mut Frame, area: Rect, wizard: &PromptWizard, pa
     }
 }
 
-fn render_markdown_lines(content: &str, out: &mut Vec<Line<'static>>, _pal: &Palette) {
-    let mut code_hl: Option<crate::highlight::CodeHighlighter> = None;
-    for raw in content.lines() {
-        if let Some(line) = format_markdown_line(raw, &mut code_hl) {
-            out.push(line);
-        }
-    }
-}
-
-fn parse_inline_spans(line: &str, pal: &Palette) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut rest = line;
-    while !rest.is_empty() {
-        let next_code = rest.find('`');
-        let next_bold = rest.find("**");
-        match (next_code, next_bold) {
-            (Some(ci), None) => {
-                if ci > 0 {
-                    spans.push(Span::styled(
-                        rest[..ci].to_string(),
-                        Style::default().fg(pal.text),
-                    ));
-                }
-                let after = &rest[ci + 1..];
-                if let Some(end) = after.find('`') {
-                    spans.push(Span::styled(
-                        after[..end].to_string(),
-                        Style::default().fg(pal.warn),
-                    ));
-                    rest = &after[end + 1..];
-                } else {
-                    spans.push(Span::styled(rest[ci..].to_string(), Style::default().fg(pal.text)));
-                    break;
-                }
-            }
-            (Some(ci), Some(bi)) if ci < bi => {
-                if ci > 0 {
-                    spans.push(Span::styled(
-                        rest[..ci].to_string(),
-                        Style::default().fg(pal.text),
-                    ));
-                }
-                let after = &rest[ci + 1..];
-                if let Some(end) = after.find('`') {
-                    spans.push(Span::styled(
-                        after[..end].to_string(),
-                        Style::default().fg(pal.warn),
-                    ));
-                    rest = &after[end + 1..];
-                } else {
-                    spans.push(Span::styled(rest[ci..].to_string(), Style::default().fg(pal.text)));
-                    break;
-                }
-            }
-            (_, Some(bi)) => {
-                if bi > 0 {
-                    spans.push(Span::styled(
-                        rest[..bi].to_string(),
-                        Style::default().fg(pal.text),
-                    ));
-                }
-                let after = &rest[bi + 2..];
-                if let Some(end) = after.find("**") {
-                    spans.push(Span::styled(
-                        after[..end].to_string(),
-                        Style::default()
-                            .fg(pal.text)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    rest = &after[end + 2..];
-                } else {
-                    spans.push(Span::styled(rest[bi..].to_string(), Style::default().fg(pal.text)));
-                    break;
-                }
-            }
-            (None, None) => {
-                spans.push(Span::styled(rest.to_string(), Style::default().fg(pal.text)));
-                break;
-            }
-        }
-    }
-    spans
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
 }

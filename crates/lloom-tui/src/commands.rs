@@ -192,7 +192,6 @@ pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
 pub enum CommandEffect {
     None,
     SendQuery(String),
-    ClearTerminal,
 }
 
 pub async fn execute_slash_command(
@@ -229,8 +228,9 @@ pub async fn execute_slash_command(
             state.should_quit = true;
         }
         "/clear" => {
+            state.transcript.clear();
+            state.scroll_from_bottom = 0;
             state.status_hint = "已清空屏幕".into();
-            return CommandEffect::ClearTerminal;
         }
         "/new" => {
             state.conversation_id = None;
@@ -239,8 +239,10 @@ pub async fn execute_slash_command(
             } else {
                 Some(arg.to_string())
             };
+            state.transcript.clear();
+            state.scroll_from_bottom = 0;
             let note = if arg.is_empty() {
-                "已开启新会话。直接输入问题即可开始对话。".to_string()
+                "已开启新会话。".to_string()
             } else {
                 format!("已开启新会话「{arg}」。")
             };
@@ -301,6 +303,8 @@ pub async fn execute_slash_command(
                 match client.delete_conversation(&cid).await {
                     Ok(()) => {
                         state.conversation_title = None;
+                        state.transcript.clear();
+                        state.scroll_from_bottom = 0;
                         state.push_info("已删除会话", vec![format!("会话 {cid} 已删除。")]);
                     }
                     Err(e) => {
@@ -957,10 +961,8 @@ pub async fn apply_picker_selection(
             Ok(detail) => {
                 state.conversation_id = Some(option.id.clone());
                 state.conversation_title = Some(detail.title.clone());
-                state.push_info(
-                    format!("恢复会话「{}」", detail.title),
-                    vec![format!("共 {} 条历史消息", detail.messages.len())],
-                );
+                state.transcript.clear();
+                state.scroll_from_bottom = 0;
                 for msg in detail.messages {
                     if msg.role == "user" {
                         state.last_user_query = Some(msg.content.clone());
