@@ -49,15 +49,21 @@ struct Args {
     session: Option<String>,
 }
 
-/// Compact inline viewport height: minimal during normal chat/streaming so
-/// native scrollback owns almost the entire terminal; expands only for popups.
+/// Compact inline viewport height for a given terminal height `term_height`:
+/// minimal during normal chat/streaming so native scrollback owns almost the
+/// entire terminal; expands only for popups.
+pub fn inline_viewport_height_for(term_height: u16, expanded: bool) -> u16 {
+    let avail = term_height.saturating_sub(2).max(4);
+    if expanded {
+        avail.min(13)
+    } else {
+        avail.min(6).max(4.min(term_height.max(1)))
+    }
+}
+
 pub fn inline_viewport_height(expanded: bool) -> u16 {
     let term_height = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
-    if expanded {
-        term_height.saturating_sub(2).clamp(8, 13)
-    } else {
-        term_height.saturating_sub(2).clamp(5, 6)
-    }
+    inline_viewport_height_for(term_height, expanded)
 }
 fn restore_terminal() {
     if KB_ENHANCED.swap(false, Ordering::SeqCst) {

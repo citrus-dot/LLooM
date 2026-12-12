@@ -37,7 +37,8 @@ pub async fn run(
     initial_session: Option<String>,
     mut viewport_y: u16,
 ) -> Result<(), String> {
-    let mut current_viewport_h = crate::inline_viewport_height(false);
+    let mut last_term_size = crossterm::terminal::size().unwrap_or((80, 24));
+    let mut current_viewport_h = crate::inline_viewport_height_for(last_term_size.1, false);
     refresh_status(&client, &mut state).await;
     flush_lines_to_scrollback(
         terminal,
@@ -114,16 +115,15 @@ pub async fn run(
                         handle_paste(&text, &mut state);
                     }
                     Some(Ok(Event::Resize(w, h))) => {
-                        let inline_h = crate::inline_viewport_height(want_expanded);
-                        current_viewport_h = inline_h;
-                        viewport_y = viewport_y.min(h.saturating_sub(inline_h));
-                        *terminal = Terminal::with_options(
-                            CrosstermBackend::new(stdout()),
-                            TerminalOptions {
-                                viewport: Viewport::Fixed(Rect::new(0, viewport_y, w, inline_h)),
-                            },
-                        )
-                        .map_err(|e| format!("调整视口失败: {e}"))?;
+                        last_term_size = (w, h);
+                        handle_resize(
+                            terminal,
+                            &mut viewport_y,
+                            &mut current_viewport_h,
+                            w,
+                            h,
+                            want_expanded,
+                        )?;
                     }
                     Some(Err(_)) | None => break,
                     _ => {}
@@ -155,6 +155,19 @@ pub async fn run(
             _ = tick_interval.tick() => {
                 if state.is_streaming() {
                     state.tick = state.tick.wrapping_add(1);
+                }
+                if let Ok(sz) = crossterm::terminal::size() {
+                    if sz != last_term_size {
+                        last_term_size = sz;
+                        handle_resize(
+                            terminal,
+                            &mut viewport_y,
+                            &mut current_viewport_h,
+                            sz.0,
+                            sz.1,
+                            want_expanded,
+                        )?;
+                    }
                 }
             }
             _ = health_interval.tick() => {
@@ -194,6 +207,39 @@ fn line_visual_rows(line: &Line<'_>, width: usize) -> usize {
         }
     }
     rows
+}
+
+fn handle_resize(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    viewport_y: &mut u16,
+    current_viewport_h: &mut u16,
+    w: u16,
+    h: u16,
+    expanded: bool,
+) -> Result<(), String> {
+    let w = w.max(1);
+    let h = h.max(1);
+    let inline_h = crate::inline_viewport_height_for(h, expanded).min(h);
+    let new_y = (*viewport_y).min(h.saturating_sub(inline_h));
+    let clear_from = (*viewport_y).min(new_y).min(h.saturating_sub(1));
+    let mut out = stdout();
+    let _ = execute!(
+        out,
+        MoveTo(0, clear_from),
+        TermClear(ClearType::FromCursorDown)
+    );
+    let _ = out.flush();
+    *current_viewport_h = inline_h;
+    *viewport_y = new_y;
+    *terminal = Terminal::with_options(
+        CrosstermBackend::new(stdout()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, *viewport_y, w, inline_h)),
+        },
+    )
+    .map_err(|e| format!("调整视口失败: {e}"))?;
+    let _ = terminal.clear();
+    Ok(())
 }
 
 fn reanchor_viewport(
