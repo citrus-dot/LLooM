@@ -570,7 +570,7 @@ fn render_composer(
     let placeholder = if state.is_streaming() {
         "生成中… 按 Esc 停止"
     } else if state.composer.vim_enabled {
-        "输入聊天内容…（Esc 切 Normal，Normal 下按 : 输入指令）"
+        "Ask anything…"
     } else {
         "Ask anything, or type / for commands…"
     };
@@ -701,10 +701,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette)
                 Style::default().fg(pal.warn),
             ));
         } else if state.composer.vim_enabled {
-            spans.push(Span::styled(
-                " · : 指令 · Esc Normal · Enter 发送 · Ctrl+C 退出",
-                Style::default().fg(pal.muted),
-            ));
+            // Keep Vim footer minimal without redundant tutorial text.
         } else {
             spans.push(Span::styled(
                 " · / 指令 · Shift+Enter 换行 · Ctrl+C 退出",

@@ -320,14 +320,7 @@ pub async fn execute_slash_command(
             };
             state.composer.enable_vim(next);
             state.cmd_bar = None;
-            state.push_info(
-                "Vim 输入模式（modalkit）",
-                vec![if next {
-                    "已开启 Vim 模式：输入框仅用于聊天编辑，Esc 切 Normal，Normal 下按 : 在底栏输入指令（如 :model / :resume / :vim off / :q）。".into()
-                } else {
-                    "已关闭 Vim 模式，恢复标准输入（输入框中以 / 触发指令）。".into()
-                }],
-            );
+            state.status_hint = if next { "Vim: ON" } else { "Vim: OFF" }.into();
         }
         "/open" => match client.open_web().await {
             Ok(_) => state.push_info(
