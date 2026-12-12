@@ -3,6 +3,7 @@
 mod app;
 mod client;
 mod commands;
+mod highlight;
 mod state;
 mod ui;
 

@@ -341,56 +341,44 @@ fn render_live_line(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palet
     frame.render_widget(Paragraph::new(line), row_area);
 }
 
-/// Format a single streaming Markdown line into a styled `Line` while updating `in_code_block`.
-pub fn format_markdown_line(raw: &str, in_code_block: &mut bool) -> Line<'static> {
+/// Format a single streaming Markdown line into a styled `Line` while updating `code_lang`.
+/// Code blocks render as borderless syntax-highlighted code.
+pub fn format_markdown_line(raw: &str, code_lang: &mut Option<String>) -> Option<Line<'static>> {
     let pal = palette();
     let trimmed = raw.trim_start();
     if let Some(lang) = trimmed.strip_prefix("```") {
-        *in_code_block = !*in_code_block;
-        return if *in_code_block {
-            let label = if lang.trim().is_empty() {
-                "code".to_string()
-            } else {
-                lang.trim().to_string()
-            };
-            Line::from(Span::styled(
-                format!("  ┌─ {label} ────────────────────"),
-                Style::default().fg(pal.border),
-            ))
+        if code_lang.is_some() {
+            *code_lang = None;
+            return Some(Line::default());
         } else {
-            Line::from(Span::styled(
-                "  └────────────────────────────",
-                Style::default().fg(pal.border),
-            ))
-        };
+            *code_lang = Some(lang.trim().to_string());
+            return Some(Line::default());
+        }
     }
-    if *in_code_block {
-        return Line::from(vec![
-            Span::styled("  │ ", Style::default().fg(pal.border)),
-            Span::styled(raw.to_string(), Style::default().fg(pal.accent)),
-        ]);
+    if let Some(lang) = code_lang.as_deref() {
+        return Some(crate::highlight::highlight_code_line(raw, lang));
     }
     if let Some(heading) = trimmed.strip_prefix("### ") {
-        return Line::from(Span::styled(
+        return Some(Line::from(Span::styled(
             format!("  {heading}"),
             Style::default()
                 .fg(pal.primary)
                 .add_modifier(Modifier::BOLD),
-        ));
+        )));
     }
     if let Some(heading) = trimmed
         .strip_prefix("## ")
         .or_else(|| trimmed.strip_prefix("# "))
     {
-        return Line::from(Span::styled(
+        return Some(Line::from(Span::styled(
             format!("  {heading}"),
             Style::default()
                 .fg(pal.accent)
                 .add_modifier(Modifier::BOLD),
-        ));
+        )));
     }
     if let Some(quote) = trimmed.strip_prefix("> ") {
-        return Line::from(vec![
+        return Some(Line::from(vec![
             Span::styled("  ▎ ", Style::default().fg(pal.muted)),
             Span::styled(
                 quote.to_string(),
@@ -398,11 +386,11 @@ pub fn format_markdown_line(raw: &str, in_code_block: &mut bool) -> Line<'static
                     .fg(pal.muted)
                     .add_modifier(Modifier::ITALIC),
             ),
-        ]);
+        ]));
     }
     let mut spans = vec![Span::raw("  ".to_string())];
     spans.extend(parse_inline_spans(raw, &pal));
-    Line::from(spans)
+    Some(Line::from(spans))
 }
 
 /// Format the compact footer badge line emitted when a streamed assistant turn finishes.
@@ -785,70 +773,12 @@ fn render_wizard_inline(frame: &mut Frame, area: Rect, wizard: &PromptWizard, pa
     }
 }
 
-fn render_markdown_lines(content: &str, out: &mut Vec<Line<'static>>, pal: &Palette) {
-    let mut in_code_block = false;
+fn render_markdown_lines(content: &str, out: &mut Vec<Line<'static>>, _pal: &Palette) {
+    let mut code_lang: Option<String> = None;
     for raw in content.lines() {
-        let trimmed = raw.trim_start();
-        if let Some(lang) = trimmed.strip_prefix("```") {
-            in_code_block = !in_code_block;
-            if in_code_block {
-                let label = if lang.trim().is_empty() {
-                    "code".to_string()
-                } else {
-                    lang.trim().to_string()
-                };
-                out.push(Line::from(Span::styled(
-                    format!("  ┌─ {label} ────────────────────"),
-                    Style::default().fg(pal.border),
-                )));
-            } else {
-                out.push(Line::from(Span::styled(
-                    "  └────────────────────────────",
-                    Style::default().fg(pal.border),
-                )));
-            }
-            continue;
+        if let Some(line) = format_markdown_line(raw, &mut code_lang) {
+            out.push(line);
         }
-        if in_code_block {
-            out.push(Line::from(vec![
-                Span::styled("  │ ", Style::default().fg(pal.border)),
-                Span::styled(raw.to_string(), Style::default().fg(pal.accent)),
-            ]));
-            continue;
-        }
-        if let Some(heading) = trimmed.strip_prefix("### ") {
-            out.push(Line::from(Span::styled(
-                format!("  {heading}"),
-                Style::default()
-                    .fg(pal.primary)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            continue;
-        }
-        if let Some(heading) = trimmed.strip_prefix("## ").or_else(|| trimmed.strip_prefix("# ")) {
-            out.push(Line::from(Span::styled(
-                format!("  {heading}"),
-                Style::default()
-                    .fg(pal.accent)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            continue;
-        }
-        if let Some(quote) = trimmed.strip_prefix("> ") {
-            out.push(Line::from(vec![
-                Span::styled("  ▎ ", Style::default().fg(pal.muted)),
-                Span::styled(
-                    quote.to_string(),
-                    Style::default()
-                        .fg(pal.muted)
-                        .add_modifier(Modifier::ITALIC),
-                ),
-            ]));
-            continue;
-        }
-        let mut spans = vec![Span::raw("  ".to_string())];
-        spans.extend(parse_inline_spans(raw, pal));
-        out.push(Line::from(spans));
     }
 }
 

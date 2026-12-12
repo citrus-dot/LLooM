@@ -698,7 +698,7 @@ async fn start_chat_turn(
         asst_seq,
         started_at: Instant::now(),
         partial_line: String::new(),
-        in_code_block: false,
+        code_lang: None,
         started_output: false,
     });
     Some(rx)
@@ -717,9 +717,9 @@ fn flush_final_stream_lines(
         started = a.started_output;
         if !a.partial_line.is_empty() {
             let tail = std::mem::take(&mut a.partial_line);
-            state
-                .pending_raw_lines
-                .push(ui::format_markdown_line(&tail, &mut a.in_code_block));
+            if let Some(line) = ui::format_markdown_line(&tail, &mut a.code_lang) {
+                state.pending_raw_lines.push(line);
+            }
             started = true;
         }
     }
@@ -727,11 +727,11 @@ fn flush_final_stream_lines(
     // emit the full Markdown content now.
     if !started && !content.is_empty() {
         state.pending_raw_lines.push(Line::default());
-        let mut in_code = false;
+        let mut code_lang: Option<String> = None;
         for l in content.lines() {
-            state
-                .pending_raw_lines
-                .push(ui::format_markdown_line(l, &mut in_code));
+            if let Some(line) = ui::format_markdown_line(l, &mut code_lang) {
+                state.pending_raw_lines.push(line);
+            }
         }
     }
     state.pending_raw_lines.extend(ui::format_assistant_footer(
@@ -966,10 +966,11 @@ fn apply_sse_event(ev: SseEvent, state: &mut AppState) {
                     while let Some(nl) = active.partial_line.find('\n') {
                         let completed = active.partial_line[..nl].trim_end_matches('\r').to_string();
                         active.partial_line.drain(..=nl);
-                        state.pending_raw_lines.push(ui::format_markdown_line(
-                            &completed,
-                            &mut active.in_code_block,
-                        ));
+                        if let Some(line) =
+                            ui::format_markdown_line(&completed, &mut active.code_lang)
+                        {
+                            state.pending_raw_lines.push(line);
+                        }
                     }
                 }
             }
