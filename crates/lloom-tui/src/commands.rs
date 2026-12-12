@@ -107,6 +107,38 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
 ];
 
+/// Fuzzy subsequence match (fzf-style): returns true if every char in `needle`
+/// appears in `haystack` in order, along with a lower-is-better rank score.
+fn fuzzy_score(needle: &str, haystack: &str) -> Option<usize> {
+    if haystack.starts_with(needle) {
+        return Some(0);
+    }
+    if let Some(pos) = haystack.find(needle) {
+        return Some(10 + pos);
+    }
+    let mut h_chars = haystack.chars().enumerate();
+    let mut first_pos = None;
+    let mut last_pos = 0usize;
+    let mut gaps = 0usize;
+    for nc in needle.chars() {
+        let mut found = None;
+        for (idx, hc) in h_chars.by_ref() {
+            if hc == nc {
+                found = Some(idx);
+                break;
+            }
+        }
+        let pos = found?;
+        if first_pos.is_none() {
+            first_pos = Some(pos);
+        } else if pos > last_pos + 1 {
+            gaps += pos - last_pos - 1;
+        }
+        last_pos = pos;
+    }
+    Some(100 + gaps * 4 + first_pos.unwrap_or(0))
+}
+
 pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
     let q = prefix.trim().to_ascii_lowercase();
     let needle = q
@@ -116,18 +148,17 @@ pub fn match_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
     if needle.is_empty() {
         return SLASH_COMMANDS.iter().collect();
     }
-    let mut starts: Vec<&'static SlashCommandSpec> = Vec::new();
-    let mut contains: Vec<&'static SlashCommandSpec> = Vec::new();
-    for cmd in SLASH_COMMANDS {
+    let mut scored: Vec<(usize, usize, &'static SlashCommandSpec)> = Vec::new();
+    for (idx, cmd) in SLASH_COMMANDS.iter().enumerate() {
         let name = cmd.name.trim_start_matches('/');
-        if name.starts_with(needle) {
-            starts.push(cmd);
-        } else if name.contains(needle) || cmd.description.to_ascii_lowercase().contains(needle) {
-            contains.push(cmd);
+        if let Some(score) = fuzzy_score(needle, name) {
+            scored.push((score, idx, cmd));
+        } else if cmd.description.to_ascii_lowercase().contains(needle) {
+            scored.push((500, idx, cmd));
         }
     }
-    starts.extend(contains);
-    starts
+    scored.sort_by_key(|&(score, idx, _)| (score, idx));
+    scored.into_iter().map(|(_, _, cmd)| cmd).collect()
 }
 
 pub enum CommandEffect {
@@ -1112,5 +1143,11 @@ mod tests {
 
         let by_desc = match_commands("/预算");
         assert!(by_desc.iter().any(|c| c.name == "/budget"));
+
+        // Subsequence fuzzy match (fzf-style)
+        let fuzzy = match_commands(":bg");
+        assert_eq!(fuzzy.first().map(|c| c.name), Some("/budget"));
+        let fuzzy_m = match_commands("/md");
+        assert!(fuzzy_m.iter().any(|c| c.name == "/model"));
     }
 }

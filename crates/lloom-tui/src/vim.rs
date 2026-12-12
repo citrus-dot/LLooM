@@ -126,6 +126,16 @@ impl VimEngine {
         }
     }
 
+    /// Force-return to Normal mode regardless of current sub-mode (Insert / Visual / OperatorPending).
+    pub fn force_normal(&mut self) {
+        for _ in 0..3 {
+            if self.is_normal_mode() {
+                break;
+            }
+            let _ = self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+    }
+
     /// Insert pasted text directly at cursor.
     pub fn insert_paste(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -143,14 +153,32 @@ impl VimEngine {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
+        // In Normal mode, ignore non-ASCII characters (e.g. accidental CJK IME input)
+        // so they can never leak into the buffer while in NORMAL state.
+        if self.is_normal_mode() {
+            if let KeyCode::Char(c) = key.code {
+                if !c.is_ascii() {
+                    return VimOutcome::Handled;
+                }
+            }
+        }
         let Some(tk) = to_terminal_key(key) else {
             return VimOutcome::Handled;
         };
+        let was_normal = self.is_normal_mode();
         self.bindings.input_key(tk);
         let mut outcome = VimOutcome::Handled;
         while let Some((act, ctx)) = self.bindings.pop() {
             match act {
                 Action::Editor(ed) => {
+                    // Guard: never allow raw text insertion while still in Normal mode
+                    // (except explicit commands that transition mode first).
+                    if was_normal
+                        && self.is_normal_mode()
+                        && matches!(ed, modalkit::actions::EditorAction::InsertText(_))
+                    {
+                        continue;
+                    }
                     let vctx = ViewportContext::<Cursor>::default();
                     let cctx = (self.gid, &vctx, &ctx);
                     let _ = self.buffer.editor_command(&ed, &cctx, &mut self.store);
@@ -267,6 +295,16 @@ mod tests {
         // Pressing `:` in Normal mode triggers bottom Ex command bar
         let out = vim.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
         assert_eq!(out, VimOutcome::OpenCommandBar);
+        assert!(vim.is_normal_mode());
+
+        // Non-ASCII characters in Normal mode must not insert text
+        vim.handle_key(KeyEvent::new(KeyCode::Char('你'), KeyModifiers::NONE));
+        assert_eq!(vim.get_text(), "hello world");
+
+        // force_normal reliably returns from Insert/Visual to Normal
+        vim.enter_insert();
+        assert!(vim.is_insert_mode());
+        vim.force_normal();
         assert!(vim.is_normal_mode());
     }
 }

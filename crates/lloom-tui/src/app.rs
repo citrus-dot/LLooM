@@ -12,7 +12,7 @@ use crate::state::{
 use crate::ui;
 use crate::vim::{VimCursorShape, VimOutcome};
 use crossterm::cursor::{MoveTo, SetCursorStyle};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::{
     Attribute, Color as CtColor, Print, ResetColor, SetAttribute, SetForegroundColor,
@@ -129,7 +129,7 @@ pub async fn run(
         tokio::select! {
             maybe_ev = term_events.next() => {
                 match maybe_ev {
-                    Some(Ok(Event::Key(key))) => {
+                    Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                         match handle_key(key, &mut state, &client).await {
                             KeyAction::None => {}
                             KeyAction::StartStream(rx) => stream_rx = Some(rx),
@@ -466,7 +466,7 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
                 state.status_hint = "正在停止生成…".into();
                 return KeyAction::None;
             }
-            let _ = state.composer.vim.handle_key(key);
+            state.composer.vim.force_normal();
             return KeyAction::None;
         }
         // Multiline newline shortcuts (Shift+Enter / Alt+Enter / Ctrl+Enter / Ctrl+J / LF)
@@ -525,12 +525,12 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
         return KeyAction::None;
     }
 
-    // Slash completion navigation when composer starts with `/`
+    // fzf-tab style slash completion when composer starts with `/` (standard mode)
     if let Some(prefix) = state.composer.slash_prefix().map(str::to_string) {
         let matches = match_commands(&prefix);
         if !matches.is_empty() {
             match key.code {
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::BackTab => {
                     state.slash_selected = if state.slash_selected == 0 {
                         matches.len() - 1
                     } else {
@@ -538,11 +538,23 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
                     };
                     return KeyAction::None;
                 }
-                KeyCode::Down => {
+                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.slash_selected = if state.slash_selected == 0 {
+                        matches.len() - 1
+                    } else {
+                        state.slash_selected - 1
+                    };
+                    return KeyAction::None;
+                }
+                KeyCode::Down | KeyCode::Tab => {
                     state.slash_selected = (state.slash_selected + 1) % matches.len();
                     return KeyAction::None;
                 }
-                KeyCode::Tab => {
+                KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.slash_selected = (state.slash_selected + 1) % matches.len();
+                    return KeyAction::None;
+                }
+                KeyCode::Char(' ') | KeyCode::Right => {
                     let chosen = matches[state.slash_selected.min(matches.len() - 1)];
                     state.composer.set_text(format!("{} ", chosen.name));
                     state.slash_selected = 0;
@@ -550,12 +562,8 @@ async fn handle_key(key: KeyEvent, state: &mut AppState, client: &ApiClient) -> 
                 }
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                     let chosen = matches[state.slash_selected.min(matches.len() - 1)];
-                    let raw = if matches.iter().any(|c| c.name == prefix) {
-                        state.composer.clear()
-                    } else {
-                        state.composer.clear();
-                        chosen.name.to_string()
-                    };
+                    let _ = state.composer.clear();
+                    let raw = chosen.name.to_string();
                     state.slash_selected = 0;
                     state.composer.push_history(raw.clone());
                     return match execute_slash_command(&raw, state, client).await {
@@ -672,7 +680,7 @@ async fn handle_cmd_bar_key(
             state.cmd_bar = Some(bar);
             return KeyAction::None;
         }
-        KeyCode::Up if !matches.is_empty() => {
+        KeyCode::Up | KeyCode::BackTab if !matches.is_empty() => {
             bar.selected = if bar.selected == 0 {
                 matches.len() - 1
             } else {
@@ -681,12 +689,32 @@ async fn handle_cmd_bar_key(
             state.cmd_bar = Some(bar);
             return KeyAction::None;
         }
-        KeyCode::Down if !matches.is_empty() => {
+        KeyCode::Char('p')
+            if key.modifiers.contains(KeyModifiers::CONTROL) && !matches.is_empty() =>
+        {
+            bar.selected = if bar.selected == 0 {
+                matches.len() - 1
+            } else {
+                bar.selected - 1
+            };
+            state.cmd_bar = Some(bar);
+            return KeyAction::None;
+        }
+        KeyCode::Down | KeyCode::Tab if !matches.is_empty() => {
             bar.selected = (bar.selected + 1) % matches.len();
             state.cmd_bar = Some(bar);
             return KeyAction::None;
         }
-        KeyCode::Tab if !matches.is_empty() => {
+        KeyCode::Char('n')
+            if key.modifiers.contains(KeyModifiers::CONTROL) && !matches.is_empty() =>
+        {
+            bar.selected = (bar.selected + 1) % matches.len();
+            state.cmd_bar = Some(bar);
+            return KeyAction::None;
+        }
+        KeyCode::Char(' ') | KeyCode::Right
+            if !bar.input.contains(' ') && !matches.is_empty() =>
+        {
             let chosen = matches[bar.selected.min(matches.len() - 1)];
             bar.input = format!("{} ", chosen.name.trim_start_matches('/'));
             bar.selected = 0;
@@ -699,15 +727,8 @@ async fn handle_cmd_bar_key(
                 return KeyAction::None;
             }
             let to_run = if !trimmed.contains(' ') && !matches.is_empty() {
-                let exact = matches
-                    .iter()
-                    .any(|c| c.name.trim_start_matches('/') == trimmed);
-                if exact {
-                    format!(":{trimmed}")
-                } else {
-                    let chosen = matches[bar.selected.min(matches.len() - 1)];
-                    format!(":{}", chosen.name.trim_start_matches('/'))
-                }
+                let chosen = matches[bar.selected.min(matches.len() - 1)];
+                format!(":{}", chosen.name.trim_start_matches('/'))
             } else {
                 format!(":{trimmed}")
             };

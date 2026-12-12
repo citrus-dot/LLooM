@@ -531,7 +531,11 @@ fn render_command_popup(
         height: popup_h,
     };
     let block = Block::default()
-        .title(format!(" {sigil} 命令（Tab 补全 · Enter 执行）"))
+        .title(format!(
+            " {sigil} {}/{} (Tab/S-Tab 切换 · Space 补全 · Enter 执行) ",
+            matches.len(),
+            crate::commands::SLASH_COMMANDS.len()
+        ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(pal.primary));
