@@ -1,7 +1,9 @@
 //! Codex / Antigravity style inline ratatui rendering (no fullscreen, no top header bar).
 
 use crate::commands::match_commands;
-use crate::state::{AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry};
+use crate::state::{
+    AppState, MessageStatus, PickerModal, PromptWizard, TranscriptEntry, VimMode, VimPending,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -533,8 +535,11 @@ fn render_slash_popup(
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
+    let is_vim_normal = state.composer.vim_enabled && state.composer.vim_mode == VimMode::Normal;
     let border_color = if state.is_streaming() {
         pal.warn
+    } else if is_vim_normal {
+        pal.primary
     } else if state.composer.slash_prefix().is_some() {
         pal.accent
     } else {
@@ -599,6 +604,27 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palett
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette) {
     let mut spans: Vec<Span<'static>> = Vec::new();
+    if state.composer.vim_enabled {
+        let (mode_text, mode_color) = match state.composer.vim_mode {
+            VimMode::Normal => {
+                let pend = match state.composer.vim_pending {
+                    VimPending::None => "",
+                    VimPending::Delete => " d",
+                    VimPending::Change => " c",
+                    VimPending::Yank => " y",
+                    VimPending::Goto => " g",
+                };
+                (format!(" [NORMAL{pend}]"), pal.primary)
+            }
+            VimMode::Insert => (" [INSERT]".to_string(), pal.success),
+        };
+        spans.push(Span::styled(
+            mode_text,
+            Style::default()
+                .fg(mode_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if !state.connected {
         spans.push(Span::styled(
             format!(" ○ offline ({}) ", state.server_url),

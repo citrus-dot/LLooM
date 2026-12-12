@@ -7,7 +7,7 @@ mod highlight;
 mod state;
 mod ui;
 
-use crossterm::cursor;
+use crossterm::cursor::{self, SetCursorStyle};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -48,6 +48,10 @@ struct Args {
     /// Resume an existing conversation by ID at startup
     #[arg(long)]
     session: Option<String>,
+
+    /// Enable Vim modal editing in the input composer (also toggleable via /vim)
+    #[arg(long)]
+    vim: bool,
 }
 
 /// Compact inline viewport height for a given terminal height `term_height`:
@@ -70,6 +74,7 @@ fn restore_terminal() {
     if KB_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = execute!(stdout(), SetCursorStyle::DefaultUserShape);
     let _ = disable_raw_mode();
     let _ = execute!(stdout(), DisableBracketedPaste);
 }
@@ -139,7 +144,15 @@ async fn main() {
         }
     };
 
-    let init_state = state::AppState::new(api_client.base_url().to_string(), args.model);
+    let vim_enabled = args.vim
+        || std::env::var("LLOOM_VIM")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "on" | "yes"))
+            .unwrap_or(false);
+    let init_state = state::AppState::new(
+        api_client.base_url().to_string(),
+        args.model,
+        vim_enabled,
+    );
     let result = app::run(&mut terminal, api_client, init_state, args.session, top_y).await;
 
     let _ = terminal.clear();

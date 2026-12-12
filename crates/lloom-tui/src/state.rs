@@ -57,9 +57,24 @@ pub enum TranscriptEntry {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimMode {
+    Insert,
+    Normal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimPending {
+    None,
+    Delete, // d...
+    Change, // c...
+    Yank,   // y...
+    Goto,   // g...
+}
+
 /// Multi-line text input supporting cursor movement, Shift+Enter/Ctrl+J newlines,
-/// bracketed paste, and input history navigation.
-#[derive(Debug, Default)]
+/// bracketed paste, history navigation, and optional Vim modal editing.
+#[derive(Debug)]
 pub struct Composer {
     pub text: String,
     /// Byte offset into `text` (always on a UTF-8 char boundary).
@@ -67,9 +82,232 @@ pub struct Composer {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub draft_before_history: String,
+    pub vim_enabled: bool,
+    pub vim_mode: VimMode,
+    pub vim_pending: VimPending,
+    pub yank_buf: String,
+    pub undo_stack: Vec<(String, usize)>,
+    pub redo_stack: Vec<(String, usize)>,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            draft_before_history: String::new(),
+            vim_enabled: false,
+            vim_mode: VimMode::Insert,
+            vim_pending: VimPending::None,
+            yank_buf: String::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
 }
 
 impl Composer {
+    pub fn save_undo(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(t, c)| t == &self.text && *c == self.cursor)
+        {
+            return;
+        }
+        self.undo_stack.push((self.text.clone(), self.cursor));
+        if self.undo_stack.len() > 100 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) {
+        if let Some((prev_text, prev_cursor)) = self.undo_stack.pop() {
+            self.redo_stack.push((self.text.clone(), self.cursor));
+            self.text = prev_text;
+            self.cursor = prev_cursor.min(self.text.len());
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some((next_text, next_cursor)) = self.redo_stack.pop() {
+            self.undo_stack.push((self.text.clone(), self.cursor));
+            self.text = next_text;
+            self.cursor = next_cursor.min(self.text.len());
+        }
+    }
+
+    pub fn current_line_bounds(&self) -> (usize, usize) {
+        let start = self.text[..self.cursor]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let end = self.text[self.cursor..]
+            .find('\n')
+            .map(|i| self.cursor + i)
+            .unwrap_or(self.text.len());
+        (start, end)
+    }
+
+    pub fn move_up_line(&mut self) -> bool {
+        let (line_start, _) = self.current_line_bounds();
+        if line_start == 0 {
+            return false;
+        }
+        let col_chars = self.text[line_start..self.cursor].chars().count();
+        let prev_end = line_start - 1;
+        let prev_start = self.text[..prev_end]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let target_offset = self.text[prev_start..prev_end]
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| prev_start + i)
+            .unwrap_or(prev_end);
+        self.cursor = target_offset;
+        true
+    }
+
+    pub fn move_down_line(&mut self) -> bool {
+        let (line_start, line_end) = self.current_line_bounds();
+        if line_end >= self.text.len() {
+            return false;
+        }
+        let col_chars = self.text[line_start..self.cursor].chars().count();
+        let next_start = line_end + 1;
+        let next_end = self.text[next_start..]
+            .find('\n')
+            .map(|i| next_start + i)
+            .unwrap_or(self.text.len());
+        let target_offset = self.text[next_start..next_end]
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| next_start + i)
+            .unwrap_or(next_end);
+        self.cursor = target_offset;
+        true
+    }
+
+    pub fn move_first_non_ws(&mut self) {
+        let (start, end) = self.current_line_bounds();
+        let rel = self.text[start..end]
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.cursor = start + rel;
+    }
+
+    pub fn word_forward_pos(&self) -> usize {
+        let rest = &self.text[self.cursor..];
+        let mut iter = rest.char_indices().peekable();
+        if let Some(&(_, first)) = iter.peek() {
+            if is_word_char(first) {
+                while iter.peek().is_some_and(|&(_, c)| is_word_char(c)) {
+                    iter.next();
+                }
+            } else if !first.is_whitespace() {
+                while iter
+                    .peek()
+                    .is_some_and(|&(_, c)| !c.is_whitespace() && !is_word_char(c))
+                {
+                    iter.next();
+                }
+            }
+            while iter.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
+                iter.next();
+            }
+        }
+        iter.peek()
+            .map(|&(i, _)| self.cursor + i)
+            .unwrap_or(self.text.len())
+    }
+
+    pub fn word_backward_pos(&self) -> usize {
+        let before = &self.text[..self.cursor];
+        let mut chars: Vec<(usize, char)> = before.char_indices().collect();
+        while chars.last().is_some_and(|&(_, c)| c.is_whitespace()) {
+            chars.pop();
+        }
+        let Some(&(_, last)) = chars.last() else {
+            return 0;
+        };
+        if is_word_char(last) {
+            while chars.len() > 1 && is_word_char(chars[chars.len() - 2].1) {
+                chars.pop();
+            }
+        } else {
+            while chars.len() > 1
+                && !chars[chars.len() - 2].1.is_whitespace()
+                && !is_word_char(chars[chars.len() - 2].1)
+            {
+                chars.pop();
+            }
+        }
+        chars.last().map(|&(i, _)| i).unwrap_or(0)
+    }
+
+    pub fn word_end_pos(&self) -> usize {
+        let rest = &self.text[self.cursor..];
+        let mut iter = rest.char_indices().peekable();
+        // Advance past current char
+        iter.next();
+        while iter.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
+            iter.next();
+        }
+        let Some((mut last_i, first)) = iter.peek().copied() else {
+            return self.text.len();
+        };
+        if is_word_char(first) {
+            while let Some(&(i, c)) = iter.peek() {
+                if is_word_char(c) {
+                    last_i = i;
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            while let Some(&(i, c)) = iter.peek() {
+                if !c.is_whitespace() && !is_word_char(c) {
+                    last_i = i;
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.cursor + last_i
+    }
+
+    pub fn delete_range(&mut self, start: usize, end: usize) {
+        if start >= end || end > self.text.len() {
+            return;
+        }
+        self.save_undo();
+        self.yank_buf = self.text[start..end].to_string();
+        self.text.drain(start..end);
+        self.cursor = start.min(self.text.len());
+    }
+
+    pub fn delete_current_line(&mut self) {
+        self.save_undo();
+        let (start, end) = self.current_line_bounds();
+        self.yank_buf = self.text[start..end].to_string();
+        if end < self.text.len() {
+            self.text.drain(start..=end);
+        } else if start > 0 {
+            self.text.drain(start - 1..end);
+        } else {
+            self.text.clear();
+        }
+        self.cursor = start.min(self.text.len());
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -361,7 +599,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(server_url: String, pinned_model: Option<String>) -> Self {
+    pub fn new(server_url: String, pinned_model: Option<String>, vim_enabled: bool) -> Self {
+        let composer = Composer {
+            vim_enabled,
+            ..Default::default()
+        };
         Self {
             server_url,
             connected: false,
@@ -374,7 +616,7 @@ impl AppState {
             pending_entries: Vec::new(),
             pending_raw_lines: Vec::new(),
             live_assistant: None,
-            composer: Composer::default(),
+            composer,
             slash_selected: 0,
             picker: None,
             wizard: None,
@@ -416,6 +658,10 @@ impl AppState {
     }
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +699,29 @@ mod tests {
         assert_eq!(c.slash_prefix(), None);
         c.set_text("hello".into());
         assert_eq!(c.slash_prefix(), None);
+    }
+
+    #[test]
+    fn vim_motions_delete_and_undo_work() {
+        let mut c = Composer::default();
+        c.set_text("hello world\nsecond line".into());
+        c.cursor = 0;
+        assert_eq!(c.word_forward_pos(), 6); // "world"
+        c.cursor = 6;
+        assert_eq!(c.word_end_pos(), 10); // 'd'
+        assert_eq!(c.word_backward_pos(), 0); // "hello"
+
+        assert!(c.move_down_line());
+        assert_eq!(&c.text[c.cursor..], " line");
+        assert!(c.move_up_line());
+        assert_eq!(&c.text[c.cursor..c.cursor + 5], "world");
+
+        c.delete_current_line();
+        assert_eq!(c.text, "second line");
+        assert_eq!(c.yank_buf, "hello world");
+        c.undo();
+        assert_eq!(c.text, "hello world\nsecond line");
+        c.redo();
+        assert_eq!(c.text, "second line");
     }
 }

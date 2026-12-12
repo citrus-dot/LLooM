@@ -91,6 +91,11 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "管理 /v1 OpenAI 兼容代理 API Key",
     },
     SlashCommandSpec {
+        name: "/vim",
+        usage: "/vim [on|off]",
+        description: "开启或关闭 Vim 模态输入模式",
+    },
+    SlashCommandSpec {
         name: "/open",
         usage: "/open",
         description: "在默认浏览器中打开 LLooM WebUI",
@@ -297,6 +302,24 @@ pub async fn execute_slash_command(
         "/pricing" => handle_pricing_command(arg, state, client).await,
         "/settings" => handle_settings_command(state, client).await,
         "/keys" => handle_keys_command(arg, state, client).await,
+        "/vim" => {
+            let next = match arg.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                _ => !state.composer.vim_enabled,
+            };
+            state.composer.vim_enabled = next;
+            state.composer.vim_mode = crate::state::VimMode::Insert;
+            state.composer.vim_pending = crate::state::VimPending::None;
+            state.push_info(
+                "Vim 输入模式",
+                vec![if next {
+                    "已开启 Vim 模式（Esc 切 Normal，i/a/o 切 Insert，支持 hjkl/wbe/dd/dw/cw/yy/p/u）。".into()
+                } else {
+                    "已关闭 Vim 模式，恢复标准输入。".into()
+                }],
+            );
+        }
         "/open" => match client.open_web().await {
             Ok(_) => state.push_info(
                 "已打开 WebUI",
